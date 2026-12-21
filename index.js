@@ -71,6 +71,11 @@ const ROUTES = {
     load: () => import("./chatadmin.js"),
     icon: '<path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>'
   },
+  "kantor": {
+    label: "Kantor AI",
+    load: () => import("./kantor.js"),
+    icon: '<rect x="4" y="3" width="16" height="18" rx="2"/><path d="M9 7h2M13 7h2M9 11h2M13 11h2M10 21v-4h4v4"/>'
+  },
   "akun": {
     label: "Akun",
     load: () => import("./akun.js"),
