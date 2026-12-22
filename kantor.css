@@ -13,15 +13,14 @@
 /* ---------- Panggung 3D ---------- */
 .kt-stage {
   position: relative; width: 100%;
-  aspect-ratio: 1 / 0.92; max-height: 72vh;
+  aspect-ratio: 1 / 0.9; max-height: 74vh;
   border-radius: var(--radius); overflow: hidden;
   background: linear-gradient(#bfe3f7, #e8f5fc); box-shadow: var(--shadow-sm);
 }
 .kt-canvas {
   display: block; width: 100%; height: 100%;
-  image-rendering: pixelated;       /* tampilan pixel-art */
-  image-rendering: crisp-edges;
-  touch-action: pan-y;
+  touch-action: pan-y;              /* diatur ulang oleh skrip saat zoom */
+  cursor: grab;
 }
 .kt-loading {
   position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
@@ -48,6 +47,17 @@
 .kt-bub.kt-m-alert { display: block; border-color: var(--danger); background: #fdecec; color: var(--danger); }
 .kt-bub.kt-m-idle  { display: block; opacity: .85; border-color: #cbd5e1; background: #f8fafc; color: #64748b; }
 .kt-bub.kt-m-party { display: block; border-color: var(--success); background: #e8f8ee; color: var(--success); }
+
+/* ---------- Zoom & fokus ruangan ---------- */
+.kt-zoom { position: absolute; right: 8px; bottom: 8px; display: flex; flex-direction: column; gap: 6px; z-index: 3; }
+.kt-zoom button {
+  width: 38px; height: 38px; border-radius: 10px; border: 1px solid var(--border);
+  background: rgba(255, 255, 255, .92); color: var(--text); font-size: 20px; font-weight: 700;
+  line-height: 1; cursor: pointer; box-shadow: var(--shadow-sm); padding: 0;
+}
+.kt-zoom button:active { background: var(--primary-light); }
+.kt-fokus { display: flex; gap: 6px; overflow-x: auto; padding-bottom: 2px; -webkit-overflow-scrolling: touch; }
+.kt-fokus .kt-chip { flex: none; }
 
 .kt-note { font-size: 12px; color: var(--text-muted); line-height: 1.4; }
 
