@@ -2,6 +2,7 @@
 import {
   collection, collectionGroup, query, where, getDocs
 } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js";
+import { getAuth } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js";
 import { toast } from "./ui.js";
 import { esc, fmt, createIdb } from "./lib.js";
 
@@ -12,6 +13,10 @@ const PERIODE = [7, 14, 30];   // pilihan periode (hari)
 const AMBIL_HARI = 30;         // data ditarik sekali sebanyak ini, periode lebih pendek difilter lokal
 const BATAS_AKTIF = 7;         // rata-rata repeat <= 7 hari sekali = aktif, di atas itu = jarang
 const PAGE = 40;
+const OVERLAP_HARI = 2;                    // tarik ulang 2 hari terakhir tiap refresh (jaga-jaga entri hari yang sama ditimpa)
+const FULL_TTL = 7 * 24 * 3600 * 1000;     // tiap 7 hari tarik penuh 30 hari lagi (tangkap data yang dihapus)
+const CUST_TTL = 30 * 60 * 1000;           // daftar customer dipakai ulang dari cache 30 menit
+const CUST_TTL_MANUAL = 60 * 1000;         // kalau tekan "Muat ulang", customer ditarik ulang jika cache > 1 menit
 const ROLES = ["kurir", "sales"];
 const idb = createIdb("fw-analisa");
 
@@ -28,6 +33,12 @@ function rentang(hari) {
   return { dari: ymd(s), sampai: ymd(new Date()) };
 }
 
+// tanggal "YYYY-MM-DD" dikurangi n hari
+function mundur(s, n) {
+  const [y, m, d] = String(s).split("-").map(Number);
+  return ymd(new Date(y, m - 1, d - n));
+}
+
 function tglPendek(s) {
   const [y, m, d] = String(s).split("-").map(Number);
   if (!y || !m || !d) return s;
@@ -38,7 +49,7 @@ function tglPendek(s) {
 export function mount(el, ctx) {
   const { db, profile } = ctx;
   const idCabang = profile?.idCabang ? String(profile.idCabang) : "";
-  const cacheKey = `an2:${idCabang}`;
+  const cacheKey = `an5:${idCabang}`;
 
   let alive = true;
   let data = null;               // { custs, tgl, dari, sampai }
@@ -81,35 +92,129 @@ export function mount(el, ctx) {
   const ownerEl = $("#anOwner");
 
   /* ===== Data ===== */
-  async function ambil() {
-    const { dari, sampai } = rentang(AMBIL_HARI);
-    const [cs, hs] = await Promise.all([
-      getDocs(query(collection(db, "customers"), where("idCabang", "==", idCabang))),
-      getDocs(query(
+  /* ----- Firestore REST dengan field mask (select): foto base64 TIDAK ikut terunduh ----- */
+  const fatal = (e) => e?.code === "permission-denied" || e?.code === "failed-precondition";
+
+  async function rest(structuredQuery) {
+    const user = getAuth(db.app).currentUser;
+    if (!user) throw Object.assign(new Error("belum login"), { code: "unauthenticated" });
+    const token = await user.getIdToken();
+    const proj = db.app.options.projectId;
+    const dbId = db._databaseId?.database || "(default)";
+    const res = await fetch(
+      `https://firestore.googleapis.com/v1/projects/${proj}/databases/${encodeURIComponent(dbId)}/documents:runQuery`,
+      {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ structuredQuery })
+      }
+    );
+    const body = await res.json().catch(() => null);
+    if (!res.ok) {
+      const err = (Array.isArray(body) ? body[0]?.error : body?.error) || {};
+      const status = String(err.status || "").toLowerCase().replace(/_/g, "-");
+      throw Object.assign(new Error(err.message || `HTTP ${res.status}`), { code: status || "rest-error" });
+    }
+    return (body || []).filter((r) => r.document).map((r) => r.document);
+  }
+
+  const eq = (f, v) => ({ fieldFilter: { field: { fieldPath: f }, op: "EQUAL", value: { stringValue: v } } });
+  const cmp = (f, op, v) => ({ fieldFilter: { field: { fieldPath: f }, op, value: { stringValue: v } } });
+  const sel = (...f) => ({ fields: f.map((fieldPath) => ({ fieldPath })) });
+
+  async function tarikCustomers() {
+    try {
+      const docs = await rest({
+        from: [{ collectionId: "customers" }],
+        where: eq("idCabang", idCabang),
+        select: sel("namaPelanggan", "status", "pemilik")
+      });
+      return docs.map((d) => {
+        const f = d.fields || {};
+        return {
+          id: d.name.split("/").pop(),
+          nama: f.namaPelanggan?.stringValue || "",
+          status: f.status?.booleanValue !== false,
+          pemilik: f.pemilik?.stringValue || ""
+        };
+      });
+    } catch (e) {
+      if (fatal(e)) throw e;
+      console.warn("REST customers gagal, fallback ke SDK (lebih berat):", e);
+      const cs = await getDocs(query(collection(db, "customers"), where("idCabang", "==", idCabang)));
+      return cs.docs.map((d) => {
+        const x = d.data();
+        return { id: d.id, nama: x.namaPelanggan || "", status: x.status !== false, pemilik: x.pemilik || "" };
+      });
+    }
+  }
+
+  // hasil: [{ custId, tanggal }]
+  async function tarikHarian(dariFetch, sampai) {
+    try {
+      const docs = await rest({
+        from: [{ collectionId: "dataHarian", allDescendants: true }],
+        where: { compositeFilter: { op: "AND", filters: [
+          eq("idCabang", idCabang),
+          cmp("tanggal", "GREATER_THAN_OR_EQUAL", dariFetch),
+          cmp("tanggal", "LESS_THAN_OR_EQUAL", sampai)
+        ] } },
+        select: sel("tanggal")
+      });
+      return docs.map((d) => {
+        const parts = d.name.split("/");   // .../customers/{custId}/dataHarian/{entryId}
+        return { custId: parts[parts.length - 3], tanggal: d.fields?.tanggal?.stringValue || "" };
+      });
+    } catch (e) {
+      if (fatal(e)) throw e;
+      console.warn("REST dataHarian gagal, fallback ke SDK (lebih berat):", e);
+      const hs = await getDocs(query(
         collectionGroup(db, "dataHarian"),
         where("idCabang", "==", idCabang),
-        where("tanggal", ">=", dari),
+        where("tanggal", ">=", dariFetch),
         where("tanggal", "<=", sampai)
-      ))
+      ));
+      return hs.docs.map((d) => ({ custId: d.ref.parent.parent?.id, tanggal: String(d.data().tanggal || "") }));
+    }
+  }
+
+  // prev = data cache sebelumnya (kalau ada). Tanpa prev = tarik penuh 30 hari.
+  async function ambil(prev, manual) {
+    const now = Date.now();
+    const { dari: dari30, sampai } = rentang(AMBIL_HARI);
+
+    const bisaInkremental = !!(prev && prev.tgl && prev.fullAt && (now - prev.fullAt) < FULL_TTL && prev.dari && prev.dari <= dari30);
+    const dariFetch = bisaInkremental
+      ? (mundur(prev.sampai, OVERLAP_HARI) > dari30 ? mundur(prev.sampai, OVERLAP_HARI) : dari30)
+      : dari30;
+
+    const pakaiCacheCust = !!(prev && prev.custs && prev.custsAt && (now - prev.custsAt) < (manual ? CUST_TTL_MANUAL : CUST_TTL));
+
+    const [custsBaru, harian] = await Promise.all([
+      pakaiCacheCust ? null : tarikCustomers(),
+      tarikHarian(dariFetch, sampai)
     ]);
+    const custs = pakaiCacheCust ? prev.custs : custsBaru;
 
-    // foto & field berat lain sengaja dibuang, cukup yang dipakai analisa
-    const custs = cs.docs.map((d) => {
-      const x = d.data();
-      return { id: d.id, nama: x.namaPelanggan || "", status: x.status !== false, pemilik: x.pemilik || "" };
-    });
-
-    // induk dokumen dataHarian = dokumen customer; tanggal dihitung unik per customer
+    // tanggal lama dari cache (sebelum dariFetch), tanggal baru dari server
     const tgl = {};
-    hs.forEach((d) => {
-      const id = d.ref.parent.parent?.id;
-      const t = String(d.data().tanggal || "");
-      if (!id || !t) return;
-      (tgl[id] ||= new Set()).add(t);
+    if (bisaInkremental) {
+      Object.keys(prev.tgl).forEach((id) => {
+        const keep = prev.tgl[id].filter((t) => t >= dari30 && t < dariFetch);
+        if (keep.length) tgl[id] = new Set(keep);
+      });
+    }
+    harian.forEach(({ custId, tanggal }) => {
+      if (!custId || !tanggal) return;
+      (tgl[custId] ||= new Set()).add(tanggal);
     });
     Object.keys(tgl).forEach((id) => { tgl[id] = [...tgl[id]].sort(); });
 
-    return { custs, tgl, dari, sampai };
+    return {
+      custs, tgl, dari: dari30, sampai,
+      custsAt: pakaiCacheCust ? prev.custsAt : now,
+      fullAt: bisaInkremental ? prev.fullAt : now
+    };
   }
 
   function hitungRows() {
@@ -237,7 +342,7 @@ export function mount(el, ctx) {
   }
 
   /* ===== Muat data ===== */
-  async function muat() {
+  async function muat(manual = false) {
     if (!idCabang) {
       listEl.innerHTML = `<div class="an-empty">Akun ini belum punya idCabang.</div>`;
       return;
@@ -255,7 +360,7 @@ export function mount(el, ctx) {
     }
 
     try {
-      const fresh = await ambil();
+      const fresh = await ambil(data, manual);
       if (!alive || t !== token) return;
       data = fresh;
       idb.set(cacheKey, fresh);
@@ -311,12 +416,26 @@ export function mount(el, ctx) {
     }, 200);
   });
 
-  refreshEl.addEventListener("click", () => { if (!loading) muat(); });
+  refreshEl.addEventListener("click", () => { if (!loading) muat(true); });
 
   listEl.addEventListener("click", (e) => {
     const btn = e.target.closest("[data-act]");
     if (!btn) return;
-    if (btn.dataset.act === "more") { shown += PAGE; paintList(); return; }
+    if (btn.dataset.act === "more") {
+      const q = cari.trim().toLowerCase();
+      const list = rows.filter((r) =>
+        (kat === "all" || r.k === kat) && (!q || r.nama.toLowerCase().includes(q))
+      );
+      const from = shown;
+      shown += PAGE;
+      btn.remove();
+      listEl.insertAdjacentHTML("beforeend",
+        list.slice(from, shown).map(itemHtml).join("") +
+        (list.length > shown
+          ? `<button class="an-more" type="button" data-act="more">Tampilkan lagi (${fmt(list.length - shown)})</button>`
+          : ""));
+      return;
+    }
     if (btn.dataset.act === "toggle") btn.closest(".an-item").classList.toggle("open");
   });
 
