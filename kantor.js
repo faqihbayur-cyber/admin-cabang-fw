@@ -1,4 +1,4 @@
-// kantor.js — view Kantor AI: gambar gedung + close-up tiap lantai, karakter bergerak sesuai tugas konten ASLI dari bot WA
+// kantor.js — view Kantor AI: kantor 3D (voxel) yang bergerak sesuai tugas konten ASLI dari bot WA
 // Data: konten_tugas dan konten_log dibaca langsung. Semua aksi (buat, setujui, koreksi, batal) lewat Cloud Function kontenWeb.
 // Karakter hanya "bekerja" kalau memang ada tugas di tahap itu. Kalau tidak ada tugas, mereka santai.
 import {
@@ -9,6 +9,7 @@ import { getFunctions, httpsCallable } from "https://www.gstatic.com/firebasejs/
 
 export const css = new URL("./kantor.css", import.meta.url).href;
 
+const THREE_URL = "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js";
 const MACET_MS = 10 * 60 * 1000;      // tugas "bekerja" lebih dari 10 menit tanpa perubahan = dianggap macet
 const GAGAL_MS = 60 * 60 * 1000;      // tugas gagal ditampilkan selama 1 jam
 const PARTY_MS = 60 * 1000;           // perayaan setelah tayang selama 1 menit
@@ -114,475 +115,1048 @@ function labelStatus(t) {
 }
 const LABEL_JENIS = { gambar: "Gambar", caption: "Teks", video: "Video" };
 
-export const _test = { tahapDari, hitungPeran, jadwalDari, tentukan, rencanaJalan };
+export const _test = { tahapDari, hitungPeran };
 
-/* ---------- Jadwal harian (WIB) ---------- */
-// Jam sholat sengaja dibuat perkiraan (bukan jadwal resmi). Ubah angka di sini kalau mau.
-export const JADWAL = {
-  subuh: 4 * 60 + 10, zuhur: 11 * 60 + 55, ashar: 15 * 60 + 30, magrib: 18 * 60 + 10,
-  jamaah: 5,                              // menit per sholat berjamaah
-  istirahatZuhur: 50, istirahatAshar: 20, // menit, dihitung dari awal sholat
-  kerjaMulai: 7 * 60, kerjaSelesai: 17 * 60,
-  tidurMulai: 21 * 60, tidurSelesai: 4 * 60
-};
-export function waktuWIB(ms) {
-  const d = new Date(ms + 7 * 3600 * 1000);
-  return { menit: d.getUTCHours() * 60 + d.getUTCMinutes(), hari: d.getUTCDay() };
-}
-export function jadwalDari(ms) {
-  const { menit: m, hari } = waktuWIB(ms);
-  const J = JADWAL, libur = hari === 0;
-  const dlm = (a, n) => m >= a && m < a + n;
-  const mk = (fase, label, jamaah) => ({ fase, label, jamaah: !!jamaah, libur, menit: m });
-  if (dlm(J.subuh, J.jamaah)) return mk("sholat", "Sholat Subuh berjamaah", true);
-  if (dlm(J.zuhur, J.jamaah)) return mk("sholat", "Sholat Zuhur berjamaah", true);
-  if (dlm(J.ashar, J.jamaah)) return mk("sholat", "Sholat Ashar berjamaah", true);
-  if (dlm(J.magrib, J.jamaah)) return mk("sholat", "Sholat Magrib berjamaah", true);
-  if (m >= J.tidurMulai || m < J.tidurSelesai) return mk("tidur", "Waktu tidur");
-  if (dlm(J.zuhur, J.istirahatZuhur)) return mk("istirahat", "Istirahat Zuhur");
-  if (dlm(J.ashar, J.istirahatAshar)) return mk("istirahat", "Istirahat Ashar");
-  if (libur) return mk("libur", "Hari libur");
-  if (m >= J.kerjaMulai && m < J.kerjaSelesai) return mk("kerja", "Jam kerja");
-  return mk("bebas", "Waktu santai");
+/* ---------- Adegan 3D ---------- */
+function campur(hex, k) {            // campur warna dengan putih (untuk kedip layar)
+  const r = (hex >> 16) & 255, g = (hex >> 8) & 255, b = hex & 255;
+  const m = (v) => Math.round(v + (255 - v) * k);
+  return (m(r) << 16) | (m(g) << 8) | m(b);
 }
 
-/* ---------- Peta gambar ---------- */
-// Semua titik = pecahan lebar/tinggi gambar close-up (0..1). c = kotak isi gambar, m = kotak baris itu di gambar gedung.
-const ASET = new URL("./", import.meta.url).href;   // semua gambar (kt_*.webp) ditaruh satu folder dengan kantor.js
-const REF_H = 270;                       // tinggi sprite berdiri (px asli) sebagai acuan skala
-const URUT = ["f4", "f3", "f3k", "f2", "f2k", "f1", "taman"];   // atas -> bawah
-const GEDUNG = { img: "kt_gedung.webp", w: 1024, h: 1536 };
-
-const SC = {
-  f4:    { nama: "Lantai 4 · Direktur", img: "kt_f4.webp", ar: 1672 / 941, c: [.01, .12, .99, .92], m: [.03, .07, .93, .21], ph: .21, wy: .74, sl: [.15, .76] },
-  f3:    { nama: "Lantai 3 · Penjadwal, Editor QC, Cyber Security", img: "kt_f3.webp", ar: 1672 / 941, c: [.01, .14, .99, .90], m: [.03, .205, .93, .33], ph: .21, wy: .52, sl: [.10, .56] },
-  f3k:   { nama: "Lantai 3 · Kamar 1-3", img: "kt_f3k.webp", ar: 1774 / 887, c: [.01, .15, .99, .92], m: [.03, .325, .93, .455], ph: .215, wy: .58, sl: [.09, .60] },
-  f2:    { nama: "Lantai 2 · Penulis, Desainer, Admin Sosmed", img: "kt_f2.webp", ar: 1774 / 887, c: [.01, .14, .99, .92], m: [.03, .44, .93, .555], ph: .215, wy: .63, sl: [.10, .63] },
-  f2k:   { nama: "Lantai 2 · Kamar 1-3", img: "kt_f2k.webp", ar: 1774 / 887, c: [.01, .15, .99, .92], m: [.03, .55, .93, .66], ph: .215, wy: .64, sl: [.09, .64] },
-  f1:    { nama: "Lantai 1 · Mushola, Kafe, Lobi, Office Boy", img: "kt_f1.webp", ar: 1774 / 887, c: [.01, .09, .99, .80], m: [.03, .655, .93, .785], ph: .215, wy: .56, sl: [.09, .50], bawah: [.5, .60], arrNaik: [.5, .60] },
-  taman: { nama: "Taman Famili", img: "kt_taman.webp", ar: 1774 / 887, c: [.01, .17, .99, .85], m: [.03, .77, .95, .98], ph: .21, wy: .72, atas: [.5, .74], arrTurun: [.5, .74] }
-};
-
-// tempat tiap peran
-const TEMPAT = {
-  direktur:  { kursi: ["f4", .36, .53],  kasur: ["f4", .78, .61],  kamar: ["f4", .70, .68] },
-  penjadwal: { kursi: ["f3", .231, .43], kasur: ["f3k", .258, .47], kamar: ["f3k", .20, .58] },
-  editor:    { kursi: ["f3", .462, .44], kasur: ["f3k", .492, .49], kamar: ["f3k", .47, .60] },
-  cyber:     { kursi: ["f3", .719, .48], kasur: ["f3k", .75, .52],  kamar: ["f3k", .72, .62] },
-  penulis:   { kursi: ["f2", .254, .49], kasur: ["f2k", .258, .54], kamar: ["f2k", .22, .64] },
-  desainer:  { kursi: ["f2", .50, .54],  kasur: ["f2k", .50, .59],  kamar: ["f2k", .50, .66] },
-  sosmed:    { kursi: ["f2", .74, .55],  kasur: ["f2k", .76, .61],  kamar: ["f2k", .75, .67] },
-  ob:        { kursi: ["f1", .79, .44],  kasur: ["f1", .60, .46],  kamar: ["f1", .60, .54] }
-};
-// barisan sholat di mushola (lantai 1): imam di depan
-const SHOLAT = {
-  direktur: [.27, .40], penjadwal: [.23, .44], editor: [.27, .44], cyber: [.31, .44],
-  ob: [.27, .48], penulis: [.245, .515], desainer: [.285, .515], sosmed: [.325, .515]
-};
-const NAMA = { direktur: "Direktur", penjadwal: "Penjadwal", editor: "Editor QC", cyber: "Cyber", penulis: "Penulis", desainer: "Desainer", sosmed: "Sosmed", ob: "Office Boy" };
-// sprite yang ada (sisanya memakai pose berdiri)
-const SPRITE = {
-  direktur: ["stand", "walk", "phone"], penjadwal: ["stand", "walk", "sit"], editor: ["stand", "walk"],
-  cyber: ["sit", "pray"], penulis: ["stand"], desainer: ["stand"], sosmed: ["stand"], ob: ["stand"]
-};
-function spriteUntuk(id, pose) {
-  const ada = SPRITE[id];
-  let nama = "stand";
-  if (pose === "jalan" && ada.includes("walk")) nama = "walk";
-  else if (pose === "sholat" && ada.includes("pray")) nama = "pray";
-  else if (pose === "telepon" && ada.includes("phone")) nama = "phone";
-  else if (!ada.includes("stand")) nama = ada[0];
-  return `kt_sp_${id}_${nama}.webp`;
-}
-
-// tempat santai (di luar jam kerja / istirahat)
-function tempatBebas(id, jd, rnd) {
-  const T = TEMPAT[id];
-  const j = (v, s) => v + (rnd() - .5) * (s || .03);
-  const p = (scene, x, y, pose, teks) => ({ scene, x: j(x), y: j(y, .02), pose, teks });
-  if (id === "ob") {
-    const o = [
-      () => p("f1", .40, .38, "berdiri", "Melayani kafe"),
-      () => p("f1", .70, .44, "berdiri", "Mengisi air galon"),
-      () => p("f3", .50 + (rnd() - .5) * .3, .50, "berdiri", "Bersih-bersih"),
-      () => p("f2", .50 + (rnd() - .5) * .3, .62, "berdiri", "Bersih-bersih"),
-      () => p("f4", .55, .68, "berdiri", "Bersih-bersih ruang tamu"),
-      () => p("f1", .55, .56, "berdiri", "Mengepel lobi"),
-      () => p("taman", .35, .70, "berdiri", "Menyiram tanaman")
-    ];
-    return o[Math.floor(rnd() * o.length)]();
+/* Kantor 1 lantai lebar (x -18..18, z -12..12) + taman di depan (z 12..20), dinding terpotong.
+   Belakang: Direktur, meeting, Cyber, mushola. Tengah: meja kerja. Depan: pojok baca, lobi, pantry. */
+const LORONG = [-15, -7.25, -1.75, 3.75, 9.25, 14.5];      // celah antar meja
+function keLorong(x, z) {                                  // dari titik ke lorong terdekat
+  if (z < -5) {
+    const d = x < -9 ? -13.5 : (x < 3 ? -3 : (x < 11 ? 7 : 14.5));
+    return [{ x: d, z: -5.6 }, { x: d, z: -3.5 }];
   }
-  const pilihan = [
-    ["rapat", () => { const r = [[.30, .58], [.40, .50], [.50, .50], [.60, .50], [.69, .57]]; const q = r[Math.floor(rnd() * r.length)]; return p("f3", q[0], q[1], "berdiri", "Ngobrol di meja rapat"); }],
-    ["kafe", () => { const r = [[.358, .45], [.398, .45], [.435, .45]]; const q = r[Math.floor(rnd() * r.length)]; return p("f1", q[0], q[1], "duduk", "Ngopi di kafe"); }],
-    ["lobi", () => p("f1", .52 + rnd() * .16, .54, "berdiri", "Santai di lobi")],
-    ["tamu", () => p("f4", .50 + rnd() * .14, .66, "berdiri", "Ngobrol di ruang tamu")],
-    ["kamar", () => p(T.kamar[0], T.kamar[1], T.kamar[2], "berdiri", "Istirahat di kamar")],
-    ["kamar", () => p(T.kamar[0], T.kamar[1], T.kamar[2], "berdiri", "Istirahat di kamar")]
-  ];
-  const taman = [
-    () => p("taman", .15, .56, "berdiri", "Duduk di gazebo"),
-    () => p("taman", .83, .64, "duduk", "Duduk di bangku taman"),
-    () => p("taman", .37 + rnd() * .2, .72, "berdiri", "Melihat kolam ikan"),
-    () => p("taman", .30 + rnd() * .4, .70, "berdiri", "Jalan-jalan di taman")
-  ];
-  if (jd.libur && rnd() < .6) return taman[Math.floor(rnd() * taman.length)]();
-  if (rnd() < .2) return taman[Math.floor(rnd() * taman.length)]();
-  return pilihan[Math.floor(rnd() * pilihan.length)][1]();
+  if (z > 12) return [{ x: 0, z: 12.6 }, { x: 0, z: 4 }];
+  return [{ x, z: z < 0.5 ? -3.5 : 4 }];
+}
+function buatRute(x, z, tx, tz) {
+  const a = keLorong(x, z), b = keLorong(tx, tz).reverse();
+  const p = a[a.length - 1], q = b[0];
+  if (p.z !== q.z) {
+    const g = LORONG.reduce((m, n) => (Math.abs(p.x - n) + Math.abs(q.x - n) < Math.abs(p.x - m) + Math.abs(q.x - m) ? n : m));
+    a.push({ x: g, z: p.z }, { x: g, z: q.z });
+  }
+  return [...a, ...b, { x: tx, z: tz }];
 }
 
-// Mau ke mana karakter ini sekarang? null = bebas.
-export function tentukan(id, jd, pr) {
-  const T = TEMPAT[id];
-  if (jd.jamaah) {
-    const [x, y] = SHOLAT[id];
-    return { key: "sholat", scene: "f1", x, y, pose: "sholat", teks: jd.label };
-  }
-  const m = pr && pr[id] ? pr[id] : { mode: "idle", teks: "" };
-  const kerjaNyata = m.mode === "work" || m.mode === "alert" || m.mode === "party";
-  if (kerjaNyata && id !== "ob") {
-    return { key: "kursi", scene: T.kursi[0], x: T.kursi[1], y: T.kursi[2], pose: "duduk", teks: m.teks };
-  }
-  if (jd.fase === "tidur") {
-    return { key: "tidur", scene: T.kasur[0], x: T.kasur[1], y: T.kasur[2], pose: "tidur", teks: "Tidur" };
-  }
-  if (jd.fase === "kerja" && id !== "ob") {
-    const teks = m.mode === "wait" ? m.teks : "Siaga di meja";
-    return { key: "kursi", scene: T.kursi[0], x: T.kursi[1], y: T.kursi[2], pose: "duduk", teks };
-  }
-  return null;
-}
+function buatAdegan(THREE, host, panggung) {
+  const kecil = (host.clientWidth || 400) < 700;
+  const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true, powerPreference: "high-performance" });
+  let dpr = Math.min((typeof window !== "undefined" && window.devicePixelRatio) || 1, kecil ? 1.5 : 2);
+  renderer.setPixelRatio(dpr);
+  renderer.setClearColor(0x000000, 0);
+  renderer.shadowMap.enabled = true;
+  renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+  renderer.toneMapping = THREE.ACESFilmicToneMapping;
+  renderer.toneMappingExposure = 1.08;
+  const canvas = renderer.domElement;
+  canvas.className = "kt-canvas";
+  host.appendChild(canvas);
 
-// rute antar adegan: titik keluar & titik masuk tangga
-function keluar(s, arah) { const S = SC[s]; return arah > 0 ? (S.bawah || S.sl) : (S.atas || S.sl); }   // arah>0 = turun
-function masuk(s, arah) { const S = SC[s]; return arah > 0 ? (S.arrTurun || S.sl) : (S.arrNaik || S.sl); }
-function lewatJalan(sc, x0, y0, x1, y1) {
-  const wy = SC[sc].wy, st = [];
-  if (Math.abs(y0 - wy) > .03 && Math.abs(x1 - x0) > .03) st.push({ t: "jalan", x: x0, y: wy });
-  if (Math.abs(x1 - x0) > .02 && (st.length || Math.abs(y1 - wy) > .03)) st.push({ t: "jalan", x: x1, y: wy });
-  st.push({ t: "jalan", x: x1, y: y1 });
-  return st;
-}
-export function rencanaJalan(s0, x0, y0, s1, x1, y1) {
-  const a = URUT.indexOf(s0), b = URUT.indexOf(s1), steps = [];
-  if (a === b) return lewatJalan(s0, x0, y0, x1, y1);
-  const arah = b > a ? 1 : -1;
-  let s = s0, x = x0, y = y0;
-  while (s !== s1) {
-    const nx = URUT[URUT.indexOf(s) + arah];
-    const k = keluar(s, arah), d = masuk(nx, arah);
-    steps.push(...lewatJalan(s, x, y, k[0], k[1]));
-    steps.push({ t: "loncat", ke: nx, x: d[0], y: d[1] });
-    s = nx; x = d[0]; y = d[1];
+  const scene = new THREE.Scene();
+  scene.matrixAutoUpdate = false;
+  const cam = new THREE.OrthographicCamera(-1, 1, 1, -1, 1, 220);
+  const OFS = [40, 37, 40];
+  const SIN_EL = 18.5 / Math.hypot(20, 18.5, 20);
+
+  scene.add(new THREE.HemisphereLight(0xe6f2ff, 0xf3e3cf, 1.2));
+  const sun = new THREE.DirectionalLight(0xfff0d8, 2.8);
+  sun.castShadow = true;
+  sun.shadow.mapSize.set(kecil ? 1024 : 2048, kecil ? 1024 : 2048);
+  const sc = sun.shadow.camera;
+  sc.left = -30; sc.right = 30; sc.top = 30; sc.bottom = -30; sc.near = 1; sc.far = 100;
+  sun.shadow.bias = -0.0006;
+  sun.shadow.normalBias = 0.04;
+  scene.add(sun);
+  sun.position.set(16, 30, 14);
+  scene.add(sun.target);
+  const isi = new THREE.DirectionalLight(0xdde8ff, 0.55);
+  isi.position.set(-10, 8, 14);
+  scene.add(isi);
+
+  let P = scene;                         // induk bangunan yang sedang dibuat (grup lantai)
+    /* ---------- Bahan & bentuk (di-cache supaya ringan) ---------- */
+  const geos = [], texs = [], mats = {}, cacheGeo = new Map();
+  const bahan = (hex, kasar = 0.82) => {
+    const k = hex + "|" + kasar;
+    return mats[k] || (mats[k] = new THREE.MeshStandardMaterial({ color: hex, roughness: kasar, metalness: 0.02 }));
+  };
+  const kaca = () => mats.kaca || (mats.kaca = new THREE.MeshStandardMaterial({ color: 0xcfeaf7, roughness: 0.08, metalness: 0.1, transparent: true, opacity: 0.22, depthWrite: false }));
+  function geo(nama, ...args) {
+    const k = nama + JSON.stringify(args);
+    let g = cacheGeo.get(k);
+    if (!g) { g = new THREE[nama](...args); cacheGeo.set(k, g); geos.push(g); }
+    return g;
   }
-  steps.push(...lewatJalan(s, x, y, x1, y1));
-  return steps;
-}
-
-/* ---------- Tampilan gambar: gedung + close-up + karakter ---------- */
-const KEC = 0.10;            // kecepatan jalan (lebar gambar / detik)
-export function buatAdegan(host, opsi) {
-  const rnd = (opsi && opsi.rnd) || Math.random;
-  const lantaiNama = (s) => (s === "gedung" ? "Gedung Kantor AI" : SC[s].nama);
-  host.innerHTML = `
-    <div class="kt-world"><img class="kt-bg" alt="" draggable="false"><div class="kt-chs"></div><div class="kt-hack" hidden></div></div>
-    <div class="kt-judul"></div>
-    <button type="button" class="kt-back" hidden>&larr; Gedung</button>
-    <div class="kt-zoom"><button type="button" data-z="+">+</button><button type="button" data-z="-">&minus;</button></div>`;
-  const world = host.querySelector(".kt-world");
-  const bg = host.querySelector(".kt-bg");
-  const chs = host.querySelector(".kt-chs");
-  const hack = host.querySelector(".kt-hack");
-  const judul = host.querySelector(".kt-judul");
-  const back = host.querySelector(".kt-back");
-
-  const view = { mode: "gedung", scene: null, W: 0, H: 0, sw: 0, sh: 0 };
-  const cam = { s: 1, x: 0, y: 0 };
-  let peran = null, jd = jadwalDari(Date.now()), pasang = true, mati = false, raf = 0, tAkhir = 0, tTick = 0;
-  const kanan = new Set(); // karakter yang gelembungnya disematkan
-
-  const C = {};
-  ROLES.forEach((id) => {
-    const el = document.createElement("div");
-    el.className = "kt-ch";
-    el.dataset.id = id;
-    el.innerHTML = `<img class="kt-sp" alt="" draggable="false"><span class="kt-bdg"></span><div class="kt-lab"><span class="kt-nama">${esc(NAMA[id])}</span><span class="kt-bub"></span></div>`;
-    chs.appendChild(el);
-    C[id] = { id, el, img: el.querySelector(".kt-sp"), bdg: el.querySelector(".kt-bdg"), bub: el.querySelector(".kt-bub"),
-      scene: TEMPAT[id].kursi[0], x: TEMPAT[id].kursi[1], y: TEMPAT[id].kursi[2], pose: "berdiri", flip: false,
-      path: [], key: "", sampai: 0, fade: 1, fadeKe: 1, mode: "idle", teks: "", dering: 0, src: "", label: "", pin: false, lompat: null };
-  });
-
-  /* --- ukuran & kamera --- */
-  function ukuran() {
-    const sw = host.clientWidth || 360;
-    view.sw = sw;
-    if (view.mode === "gedung") {
-      view.W = sw; view.H = sw * GEDUNG.h / GEDUNG.w;
-      view.sh = Math.min(view.H, Math.max(320, (window.innerHeight || 700) * .78));
-    } else {
-      view.W = sw; view.H = sw / SC[view.scene].ar;
-      view.sh = Math.min(sw * 1.05, Math.max(300, (window.innerHeight || 700) * .72));
+  function geoBulat(w, h, d, r) {           // kotak bersudut membulat
+    const k = "bulat" + [w, h, d, r].join("|");
+    let g = cacheGeo.get(k);
+    if (g) return g;
+    r = Math.max(0.001, Math.min(r, w / 2 - 0.002, h / 2 - 0.002, d / 2 - 0.002));
+    g = new THREE.BoxGeometry(1, 1, 1, 4, 4, 4);
+    const pos = g.attributes.position, nor = g.attributes.normal;
+    const hx = w / 2, hy = h / 2, hz = d / 2;
+    const peta = (t, half) => {
+      const a = Math.round(t * 4);
+      return a <= -2 ? -half : a === -1 ? -(half - r) : a === 0 ? 0 : a === 1 ? half - r : half;
+    };
+    const jepit = (v, m) => Math.max(-m, Math.min(m, v));
+    for (let i = 0; i < pos.count; i++) {
+      const x = peta(pos.getX(i), hx), y = peta(pos.getY(i), hy), z = peta(pos.getZ(i), hz);
+      const ix = jepit(x, hx - r), iy = jepit(y, hy - r), iz = jepit(z, hz - r);
+      let dx = x - ix, dy = y - iy, dz = z - iz;
+      const len = Math.hypot(dx, dy, dz);
+      if (len > 1e-6) { dx /= len; dy /= len; dz /= len; }
+      else { dx = nor.getX(i); dy = nor.getY(i); dz = nor.getZ(i); }
+      pos.setXYZ(i, ix + dx * r, iy + dy * r, iz + dz * r);
+      nor.setXYZ(i, dx, dy, dz);
     }
-    host.style.height = view.sh + "px";
-    world.style.width = view.W + "px";
-    world.style.height = view.H + "px";
-    const f = view.W / 100;
-    hack.style.fontSize = Math.max(3, f * .62) + "px";
+    cacheGeo.set(k, g);
+    geos.push(g);
+    return g;
   }
-  function jepit() {
-    const Ws = view.W * cam.s, Hs = view.H * cam.s;
-    cam.x = Ws <= view.sw ? (view.sw - Ws) / 2 : Math.min(0, Math.max(view.sw - Ws, cam.x));
-    cam.y = Hs <= view.sh ? (view.sh - Hs) / 2 : Math.min(0, Math.max(view.sh - Hs, cam.y));
+  function pasang(m, x, y, z, parent, opt) {
+    m.position.set(x, y, z);
+    m.castShadow = !(opt && opt.bayang === false);
+    m.receiveShadow = !(opt && opt.terima === false);
+    if (!(opt && opt.hidup)) { m.updateMatrix(); m.matrixAutoUpdate = false; }
+    (parent || P).add(m);
+    return m;
   }
-  function terapkan() {
-    jepit();
-    world.style.transform = `translate(${cam.x}px,${cam.y}px) scale(${cam.s})`;
-    host.style.touchAction = cam.s > 1.02 ? "none" : "pan-y";
-    host.style.setProperty("--inv", String(view.mode === "scene" ? 1 / cam.s : 1));
+  // kotak(lebar, tinggi, dalam, warna, x, y, z, induk, {r: radius sudut, kasar, bayang, terima, hidup})
+  function kotak(w, h, d, hex, x, y, z, parent, opt) {
+    const o = opt || {};
+    const g = o.r ? geoBulat(w, h, d, o.r) : geo("BoxGeometry", w, h, d);
+    return pasang(new THREE.Mesh(g, o.bahan || bahan(hex, o.kasar)), x, y, z, parent, o);
   }
-  function zoomKe(s, cx, cy) {                 // cx, cy: titik layar yang dipertahankan
-    const ns = Math.max(1, Math.min(5, s));
-    const wx = (cx - cam.x) / cam.s, wy = (cy - cam.y) / cam.s;
-    cam.s = ns; cam.x = cx - wx * ns; cam.y = cy - wy * ns;
-    terapkan();
+  function bentuk(nama, args, hex, x, y, z, parent, opt) {
+    const o = opt || {};
+    return pasang(new THREE.Mesh(geo(nama, ...args), o.bahan || bahan(hex, o.kasar)), x, y, z, parent, o);
   }
-  function pusatKe(nx, ny, s) {                 // nx, ny pecahan dunia
-    cam.s = Math.max(1, Math.min(5, s));
-    cam.x = view.sw / 2 - nx * view.W * cam.s;
-    cam.y = view.sh / 2 - ny * view.H * cam.s;
-    terapkan();
+  function papanTeks(teks, lebar, tinggi, warnaLatar, warnaTeks, x, y, z, rotY, ukFont) {
+    const c = document.createElement("canvas");
+    c.width = 512; c.height = Math.max(64, Math.round(512 * tinggi / lebar));
+    const t = c.getContext("2d");
+    t.fillStyle = warnaLatar; t.fillRect(0, 0, c.width, c.height);
+    t.fillStyle = "rgba(255,255,255,.18)"; t.fillRect(0, 0, c.width, 6); t.fillRect(0, c.height - 6, c.width, 6);
+    t.fillStyle = warnaTeks;
+    t.font = "bold " + (ukFont || 56) + "px sans-serif";
+    t.textAlign = "center"; t.textBaseline = "middle";
+    t.fillText(teks, c.width / 2, c.height / 2 + 3);
+    const tex = new THREE.CanvasTexture(c);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    tex.anisotropy = 4;
+    texs.push(tex);
+    const m = new THREE.Mesh(geo("PlaneGeometry", lebar, tinggi), new THREE.MeshBasicMaterial({ map: tex }));
+    m.rotation.y = rotY || 0;
+    return pasang(m, x, y, z, P, { bayang: false, terima: false });
+  }
+  function gambarDinding(lukis, lebar, tinggi, x, y, z, rotY, px, py) {
+    const c = document.createElement("canvas");
+    c.width = px; c.height = py;
+    lukis(c.getContext("2d"), px, py);
+    const tex = new THREE.CanvasTexture(c);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    tex.anisotropy = 4;
+    texs.push(tex);
+    const m = new THREE.Mesh(geo("PlaneGeometry", lebar, tinggi), new THREE.MeshBasicMaterial({ map: tex }));
+    m.rotation.y = rotY || 0;
+    return pasang(m, x, y, z, P, { bayang: false, terima: false });
   }
 
-  /* --- ganti tampilan --- */
-  function tampil(mode, scene, fokusPt, zoom) {
-    view.mode = mode; view.scene = scene;
-    const src = ASET + (mode === "gedung" ? GEDUNG.img : SC[scene].img);
-    if (bg.getAttribute("src") !== src) bg.setAttribute("src", src);
-    world.classList.add("ganti");
-    ukuran();
-    if (fokusPt) pusatKe(fokusPt[0], fokusPt[1], zoom || 2); else if (mode === "scene") pusatKe(.5, .5, zoom || Math.max(1.4, view.sh / view.H)); else { cam.s = 1; cam.x = 0; cam.y = 0; terapkan(); }
-    hack.hidden = !(mode === "scene" && scene === "f3");
-    back.hidden = mode === "gedung";
-    judul.textContent = lantaiNama(mode === "gedung" ? "gedung" : scene);
-    setTimeout(() => world.classList.remove("ganti"), 30);
-    tataSemua();
+  /* ---------- Tekstur kayu & lantai ---------- */
+  const kayu = document.createElement("canvas");
+  kayu.width = 256; kayu.height = 256;
+  const kx = kayu.getContext("2d");
+  const warnaPapan = ["#e9e2d6", "#e6dfd2", "#ebe5da", "#e4ddd0"];
+  for (let i = 0; i < 8; i++) {
+    kx.fillStyle = warnaPapan[i % 4]; kx.fillRect(0, i * 32, 256, 32);
+    kx.fillStyle = "rgba(120,105,85,.16)"; kx.fillRect(0, i * 32, 256, 2);
+    kx.fillRect((i * 71) % 256, i * 32, 2, 32);
   }
-
-  /* --- tata letak karakter --- */
-  function tata(c) {
-    let vis = false, X = 0, Y = 0, h = 10;
-    if (view.mode === "scene") {
-      if (c.scene === view.scene) { vis = true; X = c.x * view.W; Y = c.y * view.H; h = SC[c.scene].ph * view.H; }
-    } else {
-      const S = SC[c.scene], [c0, c1, c2, c3] = S.c, [m0, m1, m2, m3] = S.m;
-      vis = true;
-      X = (m0 + (c.x - c0) / (c2 - c0) * (m2 - m0)) * view.W;
-      Y = (m1 + (c.y - c1) / (c3 - c1) * (m3 - m1)) * view.H;
-      h = S.ph / (c3 - c1) * (m3 - m1) * view.H * 1.35;
+  const kayuTex = new THREE.CanvasTexture(kayu);
+  kayuTex.colorSpace = THREE.SRGBColorSpace;
+  kayuTex.wrapS = THREE.RepeatWrapping; kayuTex.wrapT = THREE.RepeatWrapping;
+  kayuTex.anisotropy = 4;
+  texs.push(kayuTex);
+  const matKayu = new THREE.MeshStandardMaterial({ map: kayuTex, roughness: 0.75 });
+  function papanLantai(x0, x1, z0, z1, mat) {
+    const w = x1 - x0, d = z1 - z0;
+    const k = "pl" + w + "|" + d;
+    let g = cacheGeo.get(k);
+    if (!g) {
+      g = new THREE.PlaneGeometry(w, d);
+      const uv = g.attributes && g.attributes.uv;
+      if (uv) for (let i = 0; i < uv.count; i++) uv.setXY(i, uv.getX(i) * w / 4, uv.getY(i) * d / 4);
+      cacheGeo.set(k, g); geos.push(g);
     }
-    c.vis = vis;
-    c.el.style.display = vis ? "" : "none";
-    if (!vis) return;
-    const nama = spriteUntuk(c.id, c.pose);
-    if (c.src !== nama) { c.src = nama; c.img.src = ASET + nama; }
-    const ih = h * (c.pose === "tidur" ? .8 : 1);
-    c.img.style.height = ih + "px";
-    c.el.style.setProperty("--ih", ih + "px");
-    c.el.style.transform = `translate(${X}px,${Y}px)`;
-    c.el.style.zIndex = String(1000 + Math.round(Y) + (c.pose === "tidur" ? -300 : 0));
-    c.el.style.opacity = String(c.fade);
-    const k = c.pose;
-    c.el.className = "kt-ch kt-p-" + k + (c.flip ? " kt-flip" : "") + (view.mode === "scene" ? " kt-dekat" : "") + (c.pin ? " kt-pin" : "") + " kt-m-" + c.mode;
-    c.el.style.setProperty("--lab", (k === "duduk" ? .62 : 1) * h + "px");
+    const m = new THREE.Mesh(g, mat || matKayu);
+    m.rotation.x = -Math.PI / 2;
+    return pasang(m, (x0 + x1) / 2, 0.005, (z0 + z1) / 2, P, { bayang: false });
   }
-  function tataSemua() { ROLES.forEach((id) => tata(C[id])); }
 
-  /* --- teks & lencana --- */
-  function segarkanTeks() {
-    const now = Date.now();
-    ROLES.forEach((id) => {
-      const c = C[id], m = peran && peran[id] ? peran[id] : { mode: "idle", teks: "" };
-      c.mode = m.mode;
-      let t = m.mode === "idle" ? c.label : m.teks;
-      if (c.dering > now && m.mode !== "idle") t = "📞 " + t;
-      c.bub.textContent = t || "";
-      c.bdg.textContent = m.mode === "alert" ? "!" : m.mode === "work" ? "●" : m.mode === "wait" ? "…" : m.mode === "party" ? "★" : "";
-    });
-    if (peran && peran.cyber && peran.cyber.info) {
-      const i = peran.cyber.info;
-      hack.innerHTML = `<b>CYBER</b><br>BOT: ${i.online ? "ON" : "OFF"}<br>AKTIF ${i.aktif}<br>GAGAL ${i.gagal}<br>MACET ${i.macet}`;
+  /* ---------- Perabot umum ---------- */
+  const layar = {};
+  const DEF = {
+    direktur:  { nama: "Direktur",       baju: 0x1e3a8a, celana: 0x1f2937, rambut: 0x171717, kulit: 0xf6cfaa, aks: "dasi",     rb: "rapi",   jas: true,  layar: 0x60a5fa, lantai: 4 },
+    penjadwal: { nama: "Penjadwal",      baju: 0xf97316, celana: 0x374151, rambut: 0x3e2723, kulit: 0xf6cfaa, aks: "topi",     rb: "pendek", rompi: true, layar: 0xfbbf24, lantai: 3 },
+    editor:    { nama: "Editor QC",      baju: 0x14b8a6, celana: 0x374151, rambut: 0x1f1f1f, kulit: 0xf0c29a, aks: "kacamata", rb: "rapi",   layar: 0x5eead4, lantai: 3 },
+    cyber:     { nama: "Cyber Security", baju: 0x1e3a8a, celana: 0x111827, rambut: 0x0f0f0f, kulit: 0xf6cfaa, aks: "dasi",     rb: "jambul", jas: true,  layar: 0x22c55e, lantai: 3 },
+    penulis:   { nama: "Penulis",        baju: 0x22c55e, celana: 0x374151, rambut: 0x1f1f1f, kulit: 0xf0c29a, aks: "kacamata", rb: "pendek", layar: 0x4ade80, lantai: 2 },
+    desainer:  { nama: "Desainer",       baju: 0x9333ea, celana: 0x1e3a5f, rambut: 0x4b2e1f, kulit: 0xf8d8bb, aks: "",         rb: "panjang", cewek: true, layar: 0xc084fc, lantai: 2 },
+    sosmed:    { nama: "Admin Sosmed",   baju: 0xdc2626, celana: 0x1f2937, rambut: 0x2a1a14, kulit: 0xf8d8bb, aks: "headset",  rb: "panjang", cewek: true, layar: 0xfb7185, lantai: 2 },
+    ob:        { nama: "Office Boy",     baju: 0xf97316, celana: 0x1f2937, rambut: 0x4a3328, kulit: 0xe9b98b, aks: "topiOB",   rb: "pendek", rompi: true, layar: 0, lantai: 1 }
+  };
+
+  function telepon(parent, x, y, z) {
+    kotak(0.28, 0.08, 0.22, 0x1f2937, x, y + 0.04, z, parent, { r: 0.03 });
+    kotak(0.34, 0.05, 0.08, 0x111827, x, y + 0.11, z - 0.02, parent, { r: 0.025 });
+    kotak(0.12, 0.012, 0.1, 0xcbd5e1, x, y + 0.085, z + 0.06, parent, { bayang: false });
+  }
+  function kursi(x, z, hadap, warna) {
+    const g = new THREE.Group();
+    g.position.set(x, 0, z); g.rotation.y = hadap; P.add(g);
+    kotak(0.78, 0.14, 0.78, warna, 0, 0.5, 0, g, { r: 0.06 });
+    kotak(0.74, 0.9, 0.12, warna, 0, 1.0, -0.4, g, { r: 0.07 });
+    bentuk("CylinderGeometry", [0.06, 0.06, 0.42, 10], 0x2f3a45, 0, 0.27, 0, g);
+    for (let i = 0; i < 5; i++) {
+      const a = i * Math.PI * 2 / 5;
+      kotak(0.46, 0.06, 0.08, 0x2f3a45, Math.cos(a) * 0.23, 0.08, Math.sin(a) * 0.23, g, { r: 0.02 }).rotation.y = -a;
     }
+    return g;
+  }
+  function kursiMini(x, z, hadap, warna) {
+    const g = new THREE.Group();
+    g.position.set(x, 0, z); g.rotation.y = hadap; P.add(g);
+    kotak(0.62, 0.1, 0.62, warna, 0, 0.5, 0, g, { r: 0.04 });
+    kotak(0.62, 0.62, 0.09, warna, 0, 0.86, -0.3, g, { r: 0.05 });
+    kotak(0.1, 0.46, 0.1, 0x2f3a45, 0, 0.25, 0, g);
+    return g;
+  }
+  function rak(x, z, rotY) {
+    const g = new THREE.Group();
+    g.position.set(x, 0, z); g.rotation.y = rotY || 0; P.add(g);
+    kotak(1.6, 2.4, 0.5, 0xa97f55, 0, 1.2, 0, g, { r: 0.04 });
+    kotak(1.4, 0.04, 0.46, 0xe9d8bd, 0, 0.8, 0.02, g, { bayang: false });
+    kotak(1.4, 0.04, 0.46, 0xe9d8bd, 0, 1.6, 0.02, g, { bayang: false });
+    const buku = [0xef4444, 0x3b82f6, 0x22c55e, 0xf59e0b, 0x8b5cf6, 0x14b8a6];
+    for (let r = 0; r < 3; r++) for (let i = 0; i < 6; i++) kotak(0.14, 0.4 + (i % 3) * 0.05, 0.3, buku[(i + r) % 6], -0.55 + i * 0.22, 0.4 + r * 0.8 + 0.1, 0.06, g, { bayang: false });
+    return g;
+  }
+  function tanaman(x, z, tinggi) {
+    const t = tinggi || 1.6;
+    bentuk("CylinderGeometry", [0.42, 0.32, 0.55, 14], 0xf1eee7, x, 0.28, z, P);
+    bentuk("CylinderGeometry", [0.4, 0.4, 0.06, 14], 0x4a2f1b, x, 0.56, z, P, { bayang: false });
+    bentuk("SphereGeometry", [0.62, 14, 10], 0x4e7a52, x, 0.55 + t * 0.35, z, P);
+    bentuk("SphereGeometry", [0.46, 12, 9], 0x66936a, x + 0.22, 0.55 + t * 0.62, z - 0.1, P);
+    bentuk("SphereGeometry", [0.38, 12, 9], 0x7fa880, x - 0.18, 0.55 + t * 0.8, z + 0.08, P);
+  }
+  function karpet(cx, cz, w, d, warna) {
+    kotak(w, 0.04, d, warna, cx, 0.03, cz, P, { r: 0.015, bayang: false });
+    kotak(w - 0.5, 0.05, d - 0.5, campur(warna, 0.35), cx, 0.035, cz, P, { r: 0.015, bayang: false });
+  }
+  function sekatZ(x, z0, z1) {
+    const len = z1 - z0, zc = (z0 + z1) / 2;
+    kotak(0.26, 1.05, len, 0xfffaf0, x, 0.525, zc, P, { r: 0.05 });
+    kotak(0.1, 1.7, len - 0.1, 0, x, 1.9, zc, P, { bahan: kaca(), bayang: false, terima: false });
+  }
+  function pagarKaca(x, z, panjang, sumbu) {      // sumbu "x": memanjang ke arah x; "z": ke arah z
+    const w = sumbu === "x" ? panjang : 0.1, d = sumbu === "x" ? 0.1 : panjang;
+    kotak(w, 0.95, d, 0, x, 0.5, z, P, { bahan: kaca(), bayang: false, terima: false });
+    kotak(sumbu === "x" ? panjang : 0.12, 0.08, sumbu === "x" ? 0.12 : panjang, LIS, x, 1.0, z, P, { r: 0.03, bayang: false });
+  }
+  function jendela(x, y, z, rotY, lebar, tinggi) {
+    kotak(lebar + 0.3, tinggi + 0.3, 0.14, 0x4a4f52, x, y, z, P, { r: 0.04, bayang: false }).rotation.y = rotY;
+    gambarDinding((t, w, h) => {
+      const g = t.createLinearGradient(0, 0, 0, h);
+      g.addColorStop(0, "#cfdcdf"); g.addColorStop(1, "#eef3f2");
+      t.fillStyle = g; t.fillRect(0, 0, w, h);
+      t.fillStyle = "rgba(255,255,255,.85)";
+      t.beginPath(); t.arc(w * 0.28, h * 0.35, h * 0.12, 0, 6.3); t.arc(w * 0.36, h * 0.37, h * 0.15, 0, 6.3); t.arc(w * 0.45, h * 0.35, h * 0.11, 0, 6.3); t.fill();
+      t.strokeStyle = "#4a4f52"; t.lineWidth = 8; t.beginPath(); t.moveTo(w / 2, 0); t.lineTo(w / 2, h); t.moveTo(0, h / 2); t.lineTo(w, h / 2); t.stroke();
+    }, lebar, tinggi, x + Math.sin(rotY) * 0.09, y, z + Math.cos(rotY) * 0.09, rotY, 160, 120);
+  }
+  function papanKecil(teks, x, y, z, rotY, warna) {
+    papanTeks(teks, 2.6, 0.5, warna, "#ffffff", x, y, z, rotY, 40);
   }
 
-  /* --- rencana gerak --- */
-  function pergi(c, want, langsung) {
-    if (langsung) { c.scene = want.scene; c.x = want.x; c.y = want.y; c.path = []; c.pose = want.pose; return; }
-    c.path = rencanaJalan(c.scene, c.x, c.y, want.scene, want.x, want.y);
-    c.akhir = want;
+  // meja kerja + monitor + telepon (+ pernik khas tiap peran)
+  function meja(id, cx, cz, rotY, w, d, warnaLayar) {
+    const g = new THREE.Group();
+    g.position.set(cx, 0, cz);
+    g.rotation.y = rotY;
+    P.add(g);
+    kotak(w, 0.1, d, 0xc99b6d, 0, 0.92, 0, g, { r: 0.04 });
+    kotak(0.12, 0.88, d - 0.1, 0x8b6a47, -(w / 2 - 0.1), 0.44, 0, g, { r: 0.03 });
+    kotak(0.12, 0.88, d - 0.1, 0x8b6a47, w / 2 - 0.1, 0.44, 0, g, { r: 0.03 });
+    kotak(w - 0.3, 0.6, 0.06, 0x9c7a55, 0, 0.55, -(d / 2 - 0.12), g, { bayang: false });
+    kotak(0.8, 0.62, d - 0.3, 0x2b2f33, w / 2 - 0.62, 0.55, 0.02, g, { r: 0.04 });
+    kotak(0.7, 0.06, 0.26, 0xf1efe9, w / 2 - 0.62, 0.62, d / 2 - 0.12, g, { r: 0.02, bayang: false });
+    kotak(0.62, 0.05, 0.28, 0x3b4252, -0.1, 0.99, 0.25, g, { r: 0.02 });
+    kotak(0.16, 0.34, 0.12, 0x56616e, 0, 1.17, -0.18, g, { r: 0.04 });
+    kotak(1.34, 0.82, 0.1, 0x20262e, 0, 1.62, -0.24, g, { r: 0.07 });
+    const s = new THREE.Mesh(geo("PlaneGeometry", 1.2, 0.68), new THREE.MeshBasicMaterial({ color: 0x2c3e50 }));
+    pasang(s, 0, 1.62, -0.185, g, { bayang: false, terima: false, hidup: true });
+    layar[id] = { mesh: s, on: warnaLayar, alt: campur(warnaLayar, 0.45) };
+    bentuk("CylinderGeometry", [0.11, 0.1, 0.22, 14], 0xffffff, w / 2 - 0.45, 1.08, 0.28, g);
+    bentuk("CylinderGeometry", [0.095, 0.095, 0.02, 14], 0x6b3f1d, w / 2 - 0.45, 1.19, 0.28, g, { bayang: false });
+    kotak(0.46, 0.03, 0.34, 0xffffff, -(w / 2 - 0.65), 0.985, 0.1, g, { r: 0.01 });
+    telepon(g, 1.0, 0.97, 0.3);
+    if (id === "penjadwal") { kotak(0.38, 0.38, 0.06, 0xfde68a, w / 2 - 0.4, 1.2, -0.3, g, { r: 0.02 }); kotak(0.3, 0.28, 0.5, 0xfff7d6, -(w / 2 - 0.5), 1.12, -0.1, g, { r: 0.03 }); }
+    if (id === "penulis") { kotak(0.5, 0.1, 0.36, 0x3b82f6, -(w / 2 - 0.7), 1.04, 0.05, g, { r: 0.03 }); kotak(0.05, 0.36, 0.05, 0x374151, -(w / 2 - 0.4), 1.2, -0.3, g); kotak(0.38, 0.05, 0.05, 0x374151, -(w / 2 - 0.55), 1.38, -0.3, g); bentuk("SphereGeometry", [0.12, 12, 8], 0xfacc15, -(w / 2 - 0.72), 1.42, -0.3, g); }
+    if (id === "desainer") { kotak(0.6, 0.04, 0.42, 0x111827, -(w / 2 - 0.8), 0.99, 0.35, g, { r: 0.02 }); [0xef4444, 0xfacc15, 0x22c55e, 0x3b82f6].forEach((c, i) => kotak(0.1, 0.07, 0.1, c, -(w / 2 - 0.35) + i * 0.13, 1.0, -0.1, g, { r: 0.03 })); }
+    if (id === "sosmed") { kotak(0.2, 0.05, 0.36, 0x111827, -(w / 2 - 0.55), 0.99, 0.1, g, { r: 0.02 }); bentuk("TorusGeometry", [0.15, 0.03, 8, 16], 0xe11d48, -(w / 2 - 1.0), 1.1, 0.3, g).rotation.x = Math.PI / 2; }
+    if (id === "direktur") { kotak(0.64, 0.12, 0.18, 0xfacc15, 0, 1.0, d / 2 - 0.22, g, { r: 0.04 }); bentuk("CylinderGeometry", [0.07, 0.07, 0.5, 10], 0x2d3748, -(w / 2 - 0.5), 1.2, -0.25, g); }
+    if (id === "editor") { kotak(0.5, 0.12, 0.38, 0xffffff, -(w / 2 - 0.7), 1.0, 0.05, g, { r: 0.02 }); kotak(0.5, 0.1, 0.38, 0xfef3c7, -(w / 2 - 0.72), 1.11, 0.04, g, { r: 0.02 }); bentuk("TorusGeometry", [0.12, 0.025, 8, 16], 0x0d9488, -(w / 2 - 1.3), 1.02, 0.35, g).rotation.x = Math.PI / 2; }
+    if (id === "cyber") {
+      [-1, 1].forEach((sx) => {
+        kotak(0.9, 0.62, 0.08, 0x111827, sx * 1.25, 1.45, -0.05, g, { r: 0.05 }).rotation.y = -sx * 0.45;
+        const sm = new THREE.Mesh(geo("PlaneGeometry", 0.78, 0.5), new THREE.MeshBasicMaterial({ color: 0x052e16 }));
+        sm.position.set(sx * 1.25 - sx * 0.02, 1.45, -0.0); sm.rotation.y = -sx * 0.45;
+        const dd = 0.052; sm.position.x += Math.sin(-sx * 0.45) * dd; sm.position.z += Math.cos(-sx * 0.45) * dd;
+        pasang(sm, sm.position.x, sm.position.y, sm.position.z, g, { bayang: false, terima: false, hidup: true });
+      });
+      kotak(0.7, 0.04, 0.26, 0x14532d, 0.9, 0.985, 0.28, g, { r: 0.02 });
+    }
+    return g;
   }
-  function tickKeputusan(now, awal) {
-    jd = jadwalDari(now);
-    ROLES.forEach((id) => {
-      const c = C[id];
-      let want = tentukan(id, jd, peran);
-      if (want) {
-        c.label = want.teks;
-        if (c.key !== want.key + want.scene) {
-          c.key = want.key + want.scene;
-          pergi(c, want, awal);
-          if (awal) c.pose = want.pose;
-        } else if (!c.path.length && c.pose !== want.pose) c.pose = want.pose;
-        c.sampai = 0;
-        return;
+
+  /* ---------- Ruang & perabot kantor ---------- */
+  const KREM = 0xf6f3ec, KAYU = 0xbd8c5f, SAGE = 0x6f8a70, GELAP = 0x25292d;
+  const POI = [];
+  const acak = (a, b) => a + Math.random() * (b - a);
+  const poi = (id, x, z, hadap, pose, teks, untuk) => POI.push({ id, x, z, hadap, pose, teks, untuk, dur: [8, 14] });
+  const papan = (teks, x, z) => {
+    const c = document.createElement("canvas");
+    c.width = 512; c.height = 112;
+    const t = c.getContext("2d");
+    t.beginPath(); t.roundRect(4, 4, 504, 104, 26);
+    t.fillStyle = "#1456c8"; t.fill();
+    t.lineWidth = 8; t.strokeStyle = "#ffffff"; t.stroke();
+    t.fillStyle = "#ffffff"; t.font = "bold 54px sans-serif";
+    t.textAlign = "center"; t.textBaseline = "middle";
+    t.fillText(teks, 256, 60, 470);
+    const tex = new THREE.CanvasTexture(c);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    texs.push(tex);
+    const mat = new THREE.SpriteMaterial({ map: tex, depthTest: false, toneMapped: false });
+    mats["papan" + teks] = mat;
+    const sp = new THREE.Sprite(mat);
+    sp.position.set(x, 3.4, z); sp.scale.set(4.2, 0.92, 1); sp.renderOrder = 10;
+    P.add(sp);
+  };
+  function logoDinding(x, y, z, w, h) {
+    const c = document.createElement("canvas");
+    c.width = 768; c.height = Math.round(768 * h / w);
+    const t = c.getContext("2d");
+    const tex = new THREE.CanvasTexture(c);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    tex.anisotropy = 4;
+    texs.push(tex);
+    const lukis = (img) => {
+      const W = c.width, H = c.height;
+      t.fillStyle = "#ffffff"; t.fillRect(0, 0, W, H);
+      t.textAlign = "center"; t.textBaseline = "middle";
+      t.font = "bold " + Math.round(H * 0.19) + "px sans-serif";
+      t.fillStyle = "#1456c8"; t.fillText("FAMILI", W * (img ? 0.68 : 0.5), H * 0.38, W * 0.55);
+      t.fillStyle = "#f57c00"; t.fillText("WATER", W * (img ? 0.68 : 0.5), H * 0.64, W * 0.55);
+      if (img) {
+        const k = Math.min(W * 0.34 / img.width, H * 0.84 / img.height);
+        t.drawImage(img, W * 0.21 - img.width * k / 2, H / 2 - img.height * k / 2, img.width * k, img.height * k);
       }
-      // bebas: pilih tempat, diam sebentar, pilih lagi
-      const aktif = c.key.startsWith("bebas");
-      if (aktif && (c.path.length || c.lompat || now < c.sampai)) return;
-      const b = tempatBebas(id, jd, rnd);
-      c.key = "bebas" + now;
-      c.label = b.teks;
-      c.akhir = { ...b };
-      pergi(c, b, awal);
-      if (awal) c.pose = b.pose;
-      c.sampai = now + (15 + rnd() * 30) * 1000;
+      tex.needsUpdate = true;
+    };
+    lukis(null);
+    const img = new Image();
+    img.onload = () => lukis(img);
+    img.src = new URL("./logo.png", document.baseURI).href;
+    const mat = new THREE.MeshBasicMaterial({ map: tex, toneMapped: false });
+    mats["logo" + w + "|" + x] = mat;
+    pasang(new THREE.Mesh(geo("PlaneGeometry", w, h), mat), x, y, z, P, { bayang: false, terima: false });
+  }
+  function pohon(x, z, k) {
+    bentuk("CylinderGeometry", [0.18, 0.26, 1.6, 8], 0x7a5230, x, 0.5, z, P);
+    [[0, 2, 0, 1.2, 0x2f8f46], [0.6, 2.6, -0.3, 0.85, 0x45a857], [-0.5, 2.7, 0.3, 0.75, 0x5cbc63]].forEach(([dx, y, dz, r, w]) =>
+      bentuk("SphereGeometry", [r * (k || 1), 12, 9], w, x + dx, y, z + dz, P));
+  }
+  function semak(x, z) {
+    bentuk("SphereGeometry", [0.5, 10, 8], 0x3d9a4c, x, -0.05, z, P);
+    bentuk("SphereGeometry", [0.34, 8, 6], 0x5cbc63, x + 0.4, -0.1, z + 0.15, P);
+  }
+  function taman() {
+    kotak(56, 0.3, 42, 0x63ad52, 0, -0.75, 3, P, { bayang: false });
+    kotak(3, 0.05, 11, 0xd9d2c3, 0, -0.56, 17.8, P, { bayang: false });
+    [-24, -19.5].forEach((x) => { for (let z = -15; z <= 21; z += 5) pohon(x + (z % 2), z); });
+    [21.5, 25].forEach((x) => { for (let z = -15; z <= 21; z += 6) pohon(x, z + (x % 3)); });
+    for (let x = -14; x <= 17; x += 4.4) pohon(x, -15.5);
+    for (let x = -17; x <= 17; x += 1.7) if (Math.abs(x) > 2.4) { semak(x, 13.2); semak(x, 22.3); }
+    bentuk("CylinderGeometry", [2.9, 2.9, 0.3, 28], 0x9aa1a8, -7, -0.5, 18, P);
+    bentuk("CylinderGeometry", [2.5, 2.5, 0.34, 28], 0x3fa9e6, -7, -0.46, 18, P, { kasar: 0.15 });
+    [[-8.6, 15.9, 0.8], [-7.2, 15.6, 1.1], [-5.8, 15.9, 0.8], [-9.6, 17, 0.5], [-4.4, 17.2, 0.5]].forEach(([x, z, r]) =>
+      bentuk("DodecahedronGeometry", [r], 0x7d8288, x, 0, z, P));
+    kotak(0.9, 1.3, 0.12, 0xbfe8ff, -7.2, 0.3, 16.6, P, { kasar: 0.1 });
+    [-16.3, -12.7].forEach((x) => [15.6, 18.8].forEach((z) => kotak(0.22, 2.8, 0.22, KAYU, x, 0.8, z, P)));
+    bentuk("ConeGeometry", [3.2, 1.3, 4], 0x4a5058, -14.5, 2.85, 17.2, P).rotation.y = Math.PI / 4;
+    pasang(P.children[P.children.length - 1], -14.5, 2.85, 17.2, P);
+    kotak(3.2, 0.2, 2.8, KAYU, -14.5, -0.45, 17.2, P);
+    [-14.5, 7, 13].forEach((x, i) => {
+      kotak(2.4, 0.14, 0.75, KAYU, x, 0.35, 16.4, P, { r: 0.04 });
+      kotak(2.4, 0.7, 0.12, KAYU, x, 0.75, 16.05, P, { r: 0.04 });
+      poi("bangku" + i, x, 16.5, 0, "sit", "Santai di taman");
     });
-    segarkanTeks();
+    papan("TAMAN FAMILI", 4, 19.5);
+  }
+  function sekatKaca(x0, x1, z, pintu) {                 // dinding depan kaca dengan celah pintu
+    [[x0, pintu - 1], [pintu + 1, x1]].forEach(([a, b]) => {
+      if (b - a < 0.2) return;
+      kotak(b - a, 2.2, 0.08, 0, (a + b) / 2, 1.1, z, P, { bahan: kaca(), bayang: false, terima: false });
+      kotak(b - a, 0.14, 0.16, KAYU, (a + b) / 2, 2.25, z, P, { bayang: false });
+      kotak(b - a, 0.16, 0.16, KAYU, (a + b) / 2, 0.08, z, P, { bayang: false });
+    });
+    [x0, pintu - 1, pintu + 1, x1].forEach((x) => kotak(0.12, 2.3, 0.16, KAYU, x, 1.15, z, P));
+  }
+  function sofa(x, z, rotY, warna) {
+    const g = new THREE.Group();
+    g.position.set(x, 0, z); g.rotation.y = rotY; P.add(g);
+    kotak(2.6, 0.55, 1.1, warna, 0, 0.3, 0, g, { r: 0.16 });
+    kotak(2.6, 1.1, 0.35, warna, 0, 0.7, -0.55, g, { r: 0.15 });
+    [-1.35, 1.35].forEach((sx) => kotak(0.3, 0.85, 1.2, warna, sx, 0.45, 0, g, { r: 0.12 }));
+  }
+  function mejaBulat(x, z, r) {
+    bentuk("CylinderGeometry", [r, r, 0.08, 24], 0xf5f0e6, x, 0.8, z, P);
+    bentuk("CylinderGeometry", [0.1, 0.1, 0.76, 8], GELAP, x, 0.4, z, P);
+  }
+  function kursiLounge(x, z, rotY) {
+    const g = new THREE.Group();
+    g.position.set(x, 0, z); g.rotation.y = rotY; P.add(g);
+    kotak(1.2, 0.3, 1.05, SAGE, 0, 0.42, 0, g, { r: 0.14 });
+    kotak(1.2, 0.9, 0.24, SAGE, 0, 0.88, -0.48, g, { r: 0.12 });
+    [-0.62, 0.62].forEach((sx) => kotak(0.18, 0.42, 1, SAGE, sx, 0.66, -0.02, g, { r: 0.08 }));
+    [-0.45, 0.45].forEach((sx) => kotak(0.08, 0.3, 0.8, KAYU, sx, 0.15, 0, g));
+  }
+  function boks(x, z) {                                   // phone booth, terbuka ke depan
+    kotak(2.2, 3, 0.2, SAGE, x, 1.5, z - 0.8, P, { r: 0.09 });
+    [-1, 1].forEach((sx) => {
+      kotak(0.2, 3, 1.7, SAGE, x + sx, 1.5, z, P, { r: 0.09 });
+      kotak(0.1, 2.6, 0.1, KAYU, x + sx * 0.85, 1.3, z + 0.82, P);
+    });
+    kotak(2.2, 0.28, 1.8, SAGE, x, 3.05, z, P, { r: 0.12 });
+    kotak(1.8, 0.1, 0.1, KAYU, x, 2.62, z + 0.82, P);
+    kotak(1.6, 0.08, 0.45, KAYU, x, 1.1, z - 0.48, P);
+    bentuk("SphereGeometry", [0.13, 10, 8], 0xfff1c9, x, 2.75, z, P, { bayang: false });
+  }
+  function bangunKantor() {
+    taman();
+    kotak(10.6, 3.6, 0.35, 0xffffff, -3, 6.2, -12.2, P, { r: 0.06 });
+    [-7.4, 1.4].forEach((x) => { for (let i = 0; i < 4; i++) kotak(0.22, 3.4, 0.2, KAYU, x - 0.6 + i * 0.4, 6.2, -11.95, P); });
+    logoDinding(-3, 6.2, -11.98, 6.6, 3);
+    kotak(36.6, 0.6, 24.6, 0xd9d1c3, 0, -0.3, 0, P, { bayang: false });
+    papanLantai(-18, 18, -12, 12);
+    kotak(36.4, 4.4, 0.4, KREM, 0, 2.2, -12.2, P, { bayang: false });        // dinding belakang
+    kotak(0.4, 4.4, 24.4, 0xece4d6, -18.2, 2.2, 0, P, { bayang: false });    // dinding kiri
+    kotak(0.4, 0.7, 24.4, KREM, 18.2, 0.35, 0, P);                           // dinding potong kanan
+    [-10.1, 10.1].forEach((x) => kotak(16.2, 0.7, 0.4, KREM, x, 0.35, 12.2, P));
+
+    kotak(36.8, 0.12, 0.5, KAYU, 0, 4.46, -12.2, P, { bayang: false });
+    kotak(0.5, 0.12, 24.8, KAYU, -18.2, 4.46, 0, P, { bayang: false });
+    kotak(0.5, 0.1, 24.4, KAYU, 18.2, 0.74, 0, P);
+    [-10.1, 10.1].forEach((x) => kotak(16.2, 0.1, 0.5, KAYU, x, 0.74, 12.2, P));
+    // sekat ruang belakang
+    [-9, 3, 11].forEach((x) => { kotak(0.24, 3.2, 7, KREM, x, 1.6, -8.5, P, { r: 0.04 }); kotak(0.34, 0.1, 7, KAYU, x, 3.25, -8.5, P); });
+    sekatKaca(-18, -9, -5, -13.5); sekatKaca(-9, 3, -5, -3); sekatKaca(3, 11, -5, 7);
+
+    // Direktur
+    karpet(-13.5, -8.5, 7, 5.4, 0xb9c4b0);
+    meja("direktur", -13.5, -9.6, 0, 4.4, 1.5, DEF.direktur.layar);
+    kursi(-13.5, -7.9, Math.PI, 0x1e3a8a);
+    rak(-16.8, -11.6, 0); rak(-10.2, -11.6, 0);
+    tanaman(-17, -6, 1.5);
+    papan("DIREKTUR", -16.2, -4.6);
+
+    // Ruang meeting
+    karpet(-3, -8.5, 10, 5.6, 0xcfc8bb);
+    kotak(11.6, 4.4, 0.08, KAYU, -3, 2.2, -11.96, P, { bayang: false });
+    kotak(6, 0.14, 2, KAYU, -3, 0.95, -8.8, P, { r: 0.05 });
+    [-5.2, -0.8].forEach((x) => kotak(0.2, 0.9, 1.5, 0x8b6a47, x, 0.45, -8.8, P));
+    [-5.4, -3.8, -2.2, -0.6].forEach((x, i) => {
+      kursiMini(x, -10.4, 0, GELAP); kursiMini(x, -7.2, Math.PI, GELAP);
+      poi("rapat" + i, x, -7.2, Math.PI, "sit", "Ngobrol di ruang meeting");
+    });
+    kotak(3.8, 1.9, 0.1, 0x111827, -3, 2.3, -11.88, P, { r: 0.04 });
+    papan("RUANG MEETING", -6.8, -4.6, 3.6);
+
+    // Cyber Security + rak server
+    karpet(7, -8.5, 6.8, 5.4, 0xb9c4b0);
+    meja("cyber", 7, -9.6, 0, 4.2, 1.5, DEF.cyber.layar);
+    kursi(7, -7.9, Math.PI, GELAP);
+    [3.9, 10.1].forEach((x) => {
+      kotak(1.2, 2.6, 0.9, 0x1f2937, x, 1.3, -11.3, P, { r: 0.05 });
+      for (let i = 0; i < 6; i++) kotak(0.9, 0.06, 0.04, i % 2 ? 0x22c55e : 0x38bdf8, x, 0.5 + i * 0.35, -10.83, P, { bayang: false });
+    });
+    papan("CYBER", 4.6, -4.6, 2);
+
+    // Mushola
+    kotak(6.8, 0.04, 6.6, 0x3f8f6a, 14.5, 0.04, -8.5, P, { bayang: false });
+    [12.6, 14.5, 16.4].forEach((x) => [-10.2, -7.8].forEach((z) => kotak(1.2, 0.03, 1.9, 0x14532d, x, 0.08, z, P, { bayang: false })));
+    jendela(14.5, 2.3, -11.95, 0, 2.4, 1.2);
+    papan("MUSHOLA", 17, -4.6, 2);
+
+    // Meja kerja terbuka
+    [["penjadwal", -10, "PENJADWAL"], ["penulis", -4.5, "PENULIS"], ["desainer", 1, "DESAINER"], ["editor", 6.5, "EDITOR QC"], ["sosmed", 12, "SOSMED"]].forEach(([id, x, nama]) => {
+      karpet(x, 0.3, 4.8, 4, 0xd9d2c3);
+      meja(id, x, -0.5, 0, 4.2, 1.5, DEF[id].layar);
+      kursi(x, 1.4, Math.PI, GELAP);
+      papan(nama, x, -1.6, 2.4);
+    });
+    [-2.6, 0.4, 3.4].forEach((z) => jendela(-17.95, 2.1, z, Math.PI / 2, 2.6, 2));
+    kotak(1, 0.55, 9, KAYU, -17.4, 0.28, 0.4, P, { r: 0.05 });
+    [-2.6, 0.4, 3.4].forEach((z) => kotak(0.95, 0.22, 2.85, SAGE, -17.4, 0.66, z, P, { r: 0.09 }));
+    papan("HOT DESKS", -13.6, 2.8, 2.6);
+    tanaman(16.8, 0, 1.8);
+
+    // Pojok baca (depan kiri)
+    karpet(-13.5, 8, 7.6, 5.6, 0xded3c0);
+    rak(-17.6, 7, Math.PI / 2); rak(-17.6, 9, Math.PI / 2);
+    kursiLounge(-13.5, 6.2, 0); kursiLounge(-13.5, 10.2, Math.PI); kursiLounge(-15.7, 8.2, Math.PI / 2);
+    [6.6, 8, 9.4].forEach((z, i) => {
+      kotak(0.04, 1, 0.04, GELAP, -17.2, 3.4 - i * 0.15, z, P);
+      bentuk("SphereGeometry", [0.28, 14, 10], 0xfff4d6, -17.2, 2.75 - i * 0.15, z, P, { bayang: false });
+    });
+    mejaBulat(-13.5, 8.2, 0.8);
+    poi("baca1", -13.5, 6.3, 0, "sit", "Santai di pojok baca");
+    poi("baca2", -13.5, 10.1, Math.PI, "sit", "Santai di pojok baca");
+    papan("QUIET LIBRARY", -9.2, 10.8, 3.4);
+
+    // Lobi & resepsionis
+    karpet(0, 8.8, 11, 5.6, 0xc4d3c0);
+    kotak(4.2, 1.15, 0.9, KAYU, -3, 0.58, 7, P, { r: 0.08 });
+    kotak(4.4, 0.1, 1.1, 0xf5f0e6, -3, 1.2, 7, P, { r: 0.04 });
+    papanTeks("FAMILI WATER", 3.6, 0.7, "#0b7bd1", "#ffffff", -3, 0.62, 7.47, 0, 56);
+    boks(3, 7); boks(5.8, 7); boks(8.6, 7);
+    poi("lobi", 5.8, 7, 0, "sit", "Santai di phone booth");
+    papan("PHONE BOOTHS", 5.8, 9.6, 3.4);
+    tanaman(-6.6, 11, 1.7); tanaman(7, 11, 1.7);
+    kotak(4.6, 2.2, 0.3, KREM, -3.8, 1.1, 12.2, P, { r: 0.04 });
+    kotak(4.7, 0.1, 0.4, KAYU, -3.8, 2.25, 12.2, P);
+    logoDinding(-3.8, 0.9, 12.37, 4.2, 1.7);
+
+    // Pantry / kafe
+    kotak(8, 0.03, 6.4, 0xb9bec4, 13.8, 0.03, 8.4, P, { bayang: false });
+    kotak(5, 1.1, 0.9, 0x7c4a2d, 13, 0.55, 5.8, P, { r: 0.05 });
+    kotak(5.2, 0.1, 1.05, 0xf3ede2, 13, 1.15, 5.8, P, { r: 0.04 });
+    kotak(0.9, 0.6, 0.55, GELAP, 11.6, 1.5, 5.8, P, { r: 0.07 });
+    kotak(1, 1.7, 1, 0xe8edf2, 17, 0.85, 5.8, P, { r: 0.1 });
+    bentuk("CylinderGeometry", [0.4, 0.4, 1, 20], 0x56b8f0, 17, 2.2, 5.8, P, { kasar: 0.3 });
+    mejaBulat(13.5, 9.4, 0.9);
+    kursiMini(12.1, 9.4, Math.PI / 2, 0xc2703d); kursiMini(14.9, 9.4, -Math.PI / 2, 0xc2703d);
+    poi("kafe1", 12.1, 9.4, Math.PI / 2, "sit", "Ngopi di pantry");
+    poi("kafe2", 14.9, 9.4, -Math.PI / 2, "sit", "Ngopi di pantry");
+    poi("galon", 15.8, 6.6, 1.9, "minum", "Minum air godogan");
+    poi("layani", 14, 4.9, 0, "layani", "Menyiapkan minuman", ["ob"]);
+    poi("pel1", -7, 4.5, 0.6, "pel", "Ngepel lantai", ["ob"]);
+    poi("pel2", 7.5, -3.2, 2.4, "pel", "Ngepel lantai", ["ob"]);
+    papan("PANTRY", 16, 11, 2.4);
+
   }
 
-  /* --- gerak per frame --- */
-  function langkah(dt) {
-    ROLES.forEach((id) => {
-      const c = C[id];
-      if (c.lompat) {
-        const L = c.lompat;
-        L.t += dt;
-        if (L.fase === "keluar") {
-          c.fade = Math.max(0, 1 - L.t / .25);
-          if (L.t >= .25) { c.scene = L.ke; c.x = L.x; c.y = L.y; L.fase = "masuk"; L.t = 0; }
-        } else {
-          c.fade = Math.min(1, L.t / .25);
-          if (L.t >= .25) { c.fade = 1; c.lompat = null; }
+  const SEAT = {
+    direktur: { x: -13.5, z: -7.9 }, cyber: { x: 7, z: -7.9 }, penjadwal: { x: -10, z: 1.4 }, penulis: { x: -4.5, z: 1.4 },
+    desainer: { x: 1, z: 1.4 }, editor: { x: 6.5, z: 1.4 }, sosmed: { x: 12, z: 1.4 }
+  };
+  Object.values(SEAT).forEach((v) => { v.hadap = Math.PI; });
+  const JALAN = [[-15, -3.5], [-7, -3.5], [3.75, -3.5], [14.5, -3.5], [-7, 4], [1, 4], [9, 4], [0, 11], [0, 14], [4, 18], [-3, 14.5]];
+  bangunKantor();
+
+  /* ---------- Orang kartun ---------- */
+  function buatOrang(def) {
+    const hid = { hidup: true };
+    const g = new THREE.Group();
+    kotak(0.76, 0.82, 0.52, def.baju, 0, 0.95, 0, g, { r: 0.2, hidup: true });
+    if (def.jas) {
+      [-1, 1].forEach((sx) => {
+        const k = kotak(0.2, 0.62, 0.06, 0x172554, sx * 0.2, 1.08, 0.27, g, { r: 0.03, hidup: true, bayang: false });
+        k.rotation.z = sx * 0.12;
+      });
+    }
+    if (def.rompi) {
+      [0.8, 1.14].forEach((y) => kotak(0.8, 0.07, 0.56, 0xe5e7eb, 0, y, 0, g, { hidup: true, bayang: false, kasar: 0.3 }));
+    }
+    if (def.aks === "dasi") {
+      kotak(0.36, 0.1, 0.04, 0xffffff, 0, 1.3, 0.27, g, { hidup: true, bayang: false });
+      kotak(0.13, 0.5, 0.04, 0xdc2626, 0, 1.03, 0.28, g, { r: 0.02, hidup: true, bayang: false });
+    }
+    const head = new THREE.Group();
+    head.position.set(0, 1.92, 0);
+    head.scale.setScalar(1.24);
+    const kepala = bentuk("SphereGeometry", [0.5, 28, 20], def.kulit, 0, 0, 0, head, { hidup: true, kasar: 0.42 });
+    kepala.scale.set(1.04, 0.96, 0.98);
+    const rk = { hidup: true, kasar: 0.38 };
+    const rambut = bentuk("SphereGeometry", [0.54, 26, 14, 0, Math.PI * 2, 0, Math.PI * 0.58], def.rambut, 0, 0.04, -0.04, head, rk);
+    rambut.rotation.x = -0.3;
+    bentuk("SphereGeometry", [0.5, 18, 10, 0, Math.PI * 2, Math.PI * 0.45, Math.PI * 0.3], def.rambut, 0, -0.02, -0.12, head, { hidup: true, bayang: false, kasar: 0.38 }).scale.set(1.0, 1.0, 0.92);
+    // poni
+    [[-0.28, 0.3, 0.38, 0.5], [0, 0.34, 0.42, 0.42], [0.28, 0.3, 0.38, -0.5]].forEach(([px, py, pz, rz]) => {
+      const p = bentuk("SphereGeometry", [0.2, 12, 8], def.rambut, px, py, pz, head, { hidup: true, bayang: false, kasar: 0.38 });
+      p.scale.set(1.15, 0.7, 0.8); p.rotation.z = rz;
+    });
+    if (def.rb === "jambul") {
+      const j = bentuk("SphereGeometry", [0.24, 12, 8], def.rambut, 0.05, 0.56, 0.1, head, rk);
+      j.scale.set(1.2, 0.9, 1.3);
+    }
+    if (def.rb === "panjang") {
+      const b = bentuk("SphereGeometry", [0.56, 18, 14], def.rambut, 0, -0.18, -0.2, head, rk);
+      b.scale.set(1.0, 1.15, 0.78);
+      [-1, 1].forEach((sx) => {
+        const l = bentuk("SphereGeometry", [0.17, 10, 8], def.rambut, sx * 0.46, -0.2, 0.1, head, rk);
+        l.scale.set(0.8, 1.7, 0.9);
+      });
+    }
+    // telinga
+    [-1, 1].forEach((sx) => bentuk("SphereGeometry", [0.09, 8, 6], def.kulit, sx * 0.51, -0.02, 0.02, head, { hidup: true, bayang: false, kasar: 0.45 }).scale.set(0.5, 1, 0.8));
+    [-1, 1].forEach((sx) => {
+      bentuk("SphereGeometry", [0.105, 14, 12], 0xffffff, sx * 0.19, 0.0, 0.44, head, { hidup: true, bayang: false, kasar: 0.2 }).scale.set(1, 1.3, 0.5);
+      const iris = bentuk("SphereGeometry", [0.082, 14, 12], def.cewek ? 0x5b3a29 : 0x2b1a12, sx * 0.19, -0.005, 0.47, head, { hidup: true, bayang: false, kasar: 0.2 });
+      iris.scale.set(1, 1.3, 0.5);
+      bentuk("SphereGeometry", [0.045, 8, 8], 0x050505, sx * 0.19, -0.005, 0.495, head, { hidup: true, bayang: false }).scale.set(1, 1.3, 0.4);
+      bentuk("SphereGeometry", [0.028, 8, 6], 0xffffff, sx * 0.19 + 0.035, 0.05, 0.515, head, { hidup: true, bayang: false, kasar: 0.1 });
+      bentuk("SphereGeometry", [0.014, 6, 6], 0xffffff, sx * 0.19 - 0.025, -0.04, 0.515, head, { hidup: true, bayang: false, kasar: 0.1 });
+      const alis = kotak(0.15, 0.03, 0.03, def.rambut, sx * 0.19, 0.19, 0.46, head, { r: 0.012, hidup: true, bayang: false });
+      alis.rotation.z = sx * -0.1;
+      const pipi = bentuk("SphereGeometry", [0.075, 10, 8], 0xf79ab0, sx * 0.31, -0.14, 0.4, head, { hidup: true, bayang: false });
+      pipi.scale.set(1.2, 0.7, 0.4);
+    });
+    bentuk("SphereGeometry", [0.035, 8, 6], def.kulit, 0, -0.06, 0.5, head, { hidup: true, bayang: false, kasar: 0.4 });
+    const senyum = bentuk("TorusGeometry", [0.1, 0.018, 6, 14, Math.PI], 0x8d2f2f, 0, -0.14, 0.48, head, { hidup: true, bayang: false });
+    senyum.rotation.z = Math.PI;
+    if (def.aks === "kacamata") {
+      [-1, 1].forEach((sx) => bentuk("TorusGeometry", [0.115, 0.016, 8, 18], 0x222222, sx * 0.19, 0.0, 0.5, head, { hidup: true, bayang: false }));
+      kotak(0.1, 0.02, 0.02, 0x222222, 0, 0.02, 0.5, head, { hidup: true, bayang: false });
+    }
+    if (def.aks === "topiOB") {
+      bentuk("SphereGeometry", [0.55, 22, 12, 0, Math.PI * 2, 0, Math.PI * 0.5], 0xfbbf24, 0, 0.1, -0.02, head, { hidup: true, kasar: 0.5 });
+      kotak(0.55, 0.06, 0.36, 0xf59e0b, 0, 0.1, 0.52, head, { r: 0.03, hidup: true, bayang: false });
+    }
+    if (def.aks === "topi2") {
+      bentuk("SphereGeometry", [0.54, 20, 10, 0, Math.PI * 2, 0, Math.PI * 0.45], 0x2563eb, 0, 0.1, 0, head, hid);
+      kotak(0.5, 0.06, 0.34, 0x1d4ed8, 0, 0.1, 0.5, head, { r: 0.03, hidup: true, bayang: false });
+    }
+    if (def.aks === "hoodie") {
+      bentuk("SphereGeometry", [0.6, 20, 12, 0, Math.PI * 2, 0, Math.PI * 0.62], 0x111827, 0, 0.04, -0.06, head, hid);
+      [-1, 1].forEach((sx) => kotak(0.3, 0.06, 0.04, 0x22c55e, sx * 0.19, 0.0, 0.52, head, { hidup: true, bayang: false }));
+    }
+    if (def.aks === "topi") {
+      bentuk("SphereGeometry", [0.56, 20, 10, 0, Math.PI * 2, 0, Math.PI * 0.46], 0xfbbf24, 0, 0.1, 0, head, hid);
+      bentuk("TorusGeometry", [0.54, 0.07, 8, 22], 0xf59e0b, 0, 0.12, 0, head, { hidup: true, bayang: false }).rotation.x = Math.PI / 2;
+      bentuk("SphereGeometry", [0.13, 10, 8], 0xffffff, 0, 0.6, 0, head, hid);
+    }
+    if (def.aks === "baret") {
+      const b = bentuk("SphereGeometry", [0.56, 18, 10], 0x6b21a8, 0.06, 0.42, 0, head, hid);
+      b.scale.set(1, 0.38, 1); b.rotation.z = -0.2;
+      bentuk("SphereGeometry", [0.07, 8, 6], 0x6b21a8, 0.06, 0.6, 0, head, hid);
+    }
+    if (def.aks === "headset") {
+      bentuk("TorusGeometry", [0.54, 0.035, 8, 24, Math.PI], 0x1f2937, 0, 0.02, 0, head, hid);
+      [-1, 1].forEach((sx) => kotak(0.12, 0.3, 0.26, 0x1f2937, sx * 0.54, -0.02, 0, head, { r: 0.05, hidup: true }));
+      kotak(0.04, 0.04, 0.34, 0x1f2937, 0.46, -0.2, 0.22, head, { hidup: true, bayang: false });
+      bentuk("SphereGeometry", [0.05, 8, 6], 0xef4444, 0.46, -0.2, 0.4, head, { hidup: true, bayang: false });
+    }
+    g.add(head);
+    const lengan = (sx) => {
+      const a = new THREE.Group();
+      a.position.set(sx * 0.5, 1.28, 0);
+      kotak(0.22, 0.46, 0.22, def.baju, 0, -0.2, 0, a, { r: 0.09, hidup: true });
+      bentuk("SphereGeometry", [0.12, 10, 8], def.kulit, 0, -0.5, 0, a, hid);
+      g.add(a);
+      return a;
+    };
+    const kaki = (sx) => {
+      const l = new THREE.Group();
+      l.position.set(sx * 0.19, 0.56, 0);
+      kotak(0.3, 0.58, 0.3, def.celana, 0, -0.27, 0, l, { r: 0.11, hidup: true });
+      kotak(0.32, 0.14, 0.42, 0xf8fafc, 0, -0.52, 0.05, l, { r: 0.06, hidup: true });
+      g.add(l);
+      return l;
+    };
+    const prop = new THREE.Group();
+    prop.position.set(0.55, 0, 0.5); prop.visible = false;
+    bentuk("CylinderGeometry", [0.04, 0.04, 1.7, 8], 0x8b6a47, 0, 0.85, 0, prop, { hidup: true });
+    kotak(0.6, 0.1, 0.3, 0xe5e7eb, 0, 0.06, 0, prop, { r: 0.03, hidup: true });
+    g.add(prop);
+    scene.add(g);
+    return { g, prop, head, armL: lengan(-1), armR: lengan(1), legL: kaki(-1), legR: kaki(1), dy: 0 };
+  }
+
+  /* ---------- Orang & kebiasaan santai ---------- */
+  const SEMUA = ["direktur", "penjadwal", "editor", "cyber", "penulis", "desainer", "sosmed", "ob"];
+  const chars = SEMUA.map((id, idx) => {
+    const d = DEF[id];
+    const lab = document.createElement("div");
+    lab.className = "kt-lab";
+    lab.innerHTML = `<span class="kt-bub"></span><span class="kt-nama">${esc(d.nama)}</span>`;
+    host.appendChild(lab);
+    const j = JALAN[idx % JALAN.length];
+    return {
+      id, idx, def: d, lab,
+      bub: lab.querySelector(".kt-bub"),
+      model: buatOrang(d),
+      x: j[0], z: j[1], hadap: Math.random() * 6.28,
+      rute: [], seg: null, poi: null, sasaranPoi: null, tinggal: 0, tunggu: acak(0.5, 3), kunci: "", tujuan: ""
+    };
+  });
+  POI.forEach((p) => { p.dipakai = null; });
+
+  /* ---------- Layar Cyber Security: angka asli dari data tugas ---------- */
+  const cyberCv = document.createElement("canvas");
+  cyberCv.width = 256; cyberCv.height = 144;
+  const cyberTex = new THREE.CanvasTexture(cyberCv);
+  cyberTex.colorSpace = THREE.SRGBColorSpace;
+  texs.push(cyberTex);
+  let cyberKunci = "";
+  function gambarCyber(info, mode) {
+    const k = JSON.stringify(info) + mode;
+    if (k === cyberKunci) return;
+    cyberKunci = k;
+    const t = cyberCv.getContext("2d");
+    const merah = mode === "alert";
+    t.fillStyle = "#04110a"; t.fillRect(0, 0, 256, 144);
+    t.fillStyle = merah ? "#f87171" : "#4ade80";
+    t.font = "bold 20px monospace"; t.textAlign = "left"; t.textBaseline = "top";
+    t.fillText(merah ? "!! PERHATIAN" : "> SIAGA", 10, 8);
+    t.font = "16px monospace";
+    const baris = info ? [
+      "Tugas aktif : " + info.aktif,
+      "Gagal (1 jam): " + info.gagal,
+      "Macet       : " + info.macet,
+      "Bot         : " + (info.online ? "online" : "TERPUTUS")
+    ] : ["Menunggu data..."];
+    baris.forEach((s, i) => t.fillText(s, 10, 40 + i * 22));
+    t.fillStyle = merah ? "#7f1d1d" : "#14532d"; t.fillRect(10, 130, 236, 3);
+    cyberTex.needsUpdate = true;
+  }
+  if (layar.cyber) {
+    layar.cyber.mesh.material = new THREE.MeshBasicMaterial({ map: cyberTex });
+    layar.cyber.tex = true;
+  }
+  gambarCyber(null, "idle");
+
+  let peran = null;
+  function setPeran(map) {
+    peran = map;
+    SEMUA.forEach((id) => {
+      if (!layar[id] || layar[id].tex) return;
+      const aktif = map && map[id] && map[id].mode !== "idle";
+      if (!aktif) layar[id].mesh.material.color.setHex(0x2c3e50);
+    });
+    if (map && map.cyber) gambarCyber(map.cyber.info || null, map.cyber.mode);
+  }
+
+  /* ---------- Gerak ---------- */
+  const SPEED = 2.6;
+  function jalanKe(c, p, dt) {
+    const dx = p.x - c.x, dz = p.z - c.z, d = Math.hypot(dx, dz);
+    if (d < 0.07) { c.x = p.x; c.z = p.z; return true; }
+    const s = Math.min(d, SPEED * dt);
+    c.x += dx / d * s; c.z += dz / d * s;
+    c.hadap = Math.atan2(dx, dz);
+    return false;
+  }
+  function ikutiRute(c, dt) {
+    if (!c.rute.length) return true;
+    if (jalanKe(c, c.rute[0], dt)) c.rute.shift();
+    return c.rute.length === 0;
+  }
+  function lepasPoi(c) {
+    if (c.poi) { c.poi.dipakai = null; c.poi = null; }
+    if (c.sasaranPoi) { c.sasaranPoi.dipakai = null; c.sasaranPoi = null; }
+  }
+  function menujuKe(c, tx, tz, kunci) {
+    c.rute = buatRute(c.x, c.z, tx, tz);
+    c.tujuan = kunci;
+  }
+
+  function terapkanPose(c, pose, t) {
+    const m = c.model;
+    m.armL.rotation.set(0, 0, 0); m.armR.rotation.set(0, 0, 0);
+    m.legL.rotation.set(0, 0, 0); m.legR.rotation.set(0, 0, 0);
+    m.head.rotation.set(0, 0, 0);
+    m.dy = 0;
+    m.prop.visible = pose === "pel";
+    const duduk = Math.PI / 2;
+    switch (pose) {
+      case "walk": {
+        const s = Math.sin(t * 10) * 0.75;
+        m.legL.rotation.x = s; m.legR.rotation.x = -s;
+        m.armL.rotation.x = -s * 0.8; m.armR.rotation.x = s * 0.8;
+        m.dy = Math.abs(Math.sin(t * 10)) * 0.09;
+        m.head.rotation.z = Math.sin(t * 10) * 0.05;
+        break;
+      }
+      case "work":
+        m.legL.rotation.x = m.legR.rotation.x = -duduk;
+        m.armL.rotation.x = -1.15 + Math.sin(t * 14) * 0.2;
+        m.armR.rotation.x = -1.15 + Math.sin(t * 14 + 1.6) * 0.2;
+        m.head.rotation.x = 0.12 + Math.sin(t * 3) * 0.05;
+        m.dy = Math.abs(Math.sin(t * 14)) * 0.02;
+        break;
+      case "wait":
+        m.legL.rotation.x = m.legR.rotation.x = -duduk;
+        m.armR.rotation.z = Math.PI * 0.85 + Math.sin(t * 8) * 0.3;
+        m.armL.rotation.x = -0.8;
+        m.head.rotation.y = Math.sin(t * 1.5) * 0.35;
+        break;
+      case "alert":
+        m.legL.rotation.x = m.legR.rotation.x = -duduk;
+        m.armL.rotation.z = -Math.PI * 0.8 + Math.sin(t * 12) * 0.2;
+        m.armR.rotation.z = Math.PI * 0.8 - Math.sin(t * 12) * 0.2;
+        m.head.rotation.y = Math.sin(t * 14) * 0.4;
+        break;
+      case "party":
+        m.armR.rotation.z = Math.PI * 0.85 + Math.sin(t * 12) * 0.2;
+        m.armL.rotation.z = -Math.PI * 0.85 - Math.sin(t * 12) * 0.2;
+        m.dy = Math.abs(Math.sin(t * 7)) * 0.7;
+        m.head.rotation.z = Math.sin(t * 7) * 0.12;
+        break;
+      case "sit":
+        m.legL.rotation.x = m.legR.rotation.x = -duduk;
+        m.armL.rotation.x = -0.45; m.armR.rotation.x = -0.45;
+        m.head.rotation.y = Math.sin(t * 0.8 + c.idx) * 0.3;
+        break;
+      case "minum":
+        m.armR.rotation.x = -2.4 + Math.sin(t * 3) * 0.08;
+        m.head.rotation.x = -0.25;
+        m.armL.rotation.x = Math.sin(t * 1.6) * 0.06;
+        break;
+      case "lihat":
+        m.head.rotation.y = Math.sin(t * 0.9 + c.idx) * 0.5;
+        m.armL.rotation.x = Math.sin(t * 1.6) * 0.06;
+        m.armR.rotation.x = -Math.sin(t * 1.6) * 0.06;
+        break;
+      case "layani":
+        m.armR.rotation.x = -0.9 + Math.sin(t * 3) * 0.25;
+        m.armL.rotation.x = -0.5;
+        m.head.rotation.x = 0.1;
+        break;
+      case "pel":
+        m.armR.rotation.x = -0.7;
+        m.armL.rotation.x = -0.5;
+        m.legL.rotation.x = Math.sin(t * 3) * 0.25; m.legR.rotation.x = -Math.sin(t * 3) * 0.25;
+        m.head.rotation.x = 0.15;
+        m.dy = Math.abs(Math.sin(t * 3)) * 0.03;
+        break;
+      default: // idle: berdiri santai
+        m.armL.rotation.x = Math.sin(t * 1.6) * 0.07;
+        m.armR.rotation.x = -Math.sin(t * 1.6) * 0.07;
+        m.head.rotation.y = Math.sin(t * 0.9 + c.idx) * 0.3;
+        m.dy = Math.abs(Math.sin(t * 2.2 + c.idx)) * 0.03;
+    }
+  }
+
+  /* ---------- Kamera ---------- */
+  const AWAL = { x: 0, z: 2, zoom: 1 };
+  const kam = { ...AWAL }, tuju = { ...AWAL };
+  const ZOOM_MIN = 0.55, ZOOM_MAX = 5;
+  let baseHalfH = 14;
+  function jepitPan() {
+    tuju.x = Math.max(-24, Math.min(24, tuju.x));
+    tuju.z = Math.max(-11, Math.min(18, tuju.z));
+  }
+  function setZoom(z) { tuju.zoom = Math.max(ZOOM_MIN, Math.min(ZOOM_MAX, z)); }
+
+  /* ---------- Perilaku tiap frame ---------- */
+  const v = new THREE.Vector3();
+  function perbarui(dt, t) {
+    const W = host.clientWidth, H = host.clientHeight;
+    const label = [];
+    chars.forEach((c) => {
+      const ps = peran && peran[c.id] ? peran[c.id] : { mode: "idle", teks: "" };
+      const kerja = SEAT[c.id] && ps.mode !== "idle";
+      let pose = "idle";
+      let teks = ps.teks;
+      const mode = kerja ? ps.mode : "idle";
+      if (!kerja) teks = "";
+
+      if (kerja) {                                      // ada tugas nyata -> ke meja sendiri
+        lepasPoi(c);
+        const s = SEAT[c.id];
+        const kunciKerja = "kerja|" + c.id;
+        if (c.tujuan !== kunciKerja) menujuKe(c, s.x, s.z, kunciKerja);
+        if (!ikutiRute(c, dt)) pose = "walk";
+        else { c.hadap = s.hadap; pose = mode; }
+      } else {
+        if (c.tujuan.startsWith("kerja|")) { c.tujuan = ""; c.rute = []; c.tunggu = acak(0.3, 1.2); }
+        if (c.poi) {                                    // sedang di tempat favorit
+          c.hadap = c.poi.hadap;
+          pose = c.poi.pose;
+          teks = c.poi.teks;
+          c.tinggal -= dt;
+          if (c.tinggal <= 0) { lepasPoi(c); c.tunggu = acak(1, 3); c.tujuan = ""; }
+        } else if (c.rute.length) {                     // sedang berjalan
+          if (ikutiRute(c, dt)) {
+            if (c.sasaranPoi) { c.poi = c.sasaranPoi; c.sasaranPoi = null; c.tinggal = acak(c.poi.dur[0], c.poi.dur[1]); }
+            else c.tunggu = acak(1.5, 4);
+            c.tujuan = "";
+          } else pose = "walk";
+        } else if (c.tunggu > 0) {
+          c.tunggu -= dt;
+        } else {                                        // pilih kegiatan santai berikutnya
+          const bebas = POI.filter((p) => !p.dipakai && (!p.untuk || p.untuk.includes(c.id)));
+          const wajib = c.id === "ob" && Math.random() < 0.7;
+          const calon = wajib ? bebas.filter((p) => p.untuk) : bebas;
+          if (calon.length && (wajib || Math.random() < 0.55)) {
+            const p = calon[Math.floor(Math.random() * calon.length)];
+            p.dipakai = c.id;
+            c.sasaranPoi = p;
+            menujuKe(c, p.x, p.z, "poi|" + p.id);
+          } else {
+            const q = JALAN[Math.floor(Math.random() * JALAN.length)];
+            menujuKe(c, q[0], q[1], "jalan");
+          }
         }
-        return;
       }
-      if (!c.path.length) {
-        if (c.pose === "jalan") { c.pose = (c.akhir && c.akhir.pose) || "berdiri"; if (c.akhir) { c.x = c.akhir.x; c.y = c.akhir.y; } }
-        return;
+
+      const m = c.model;
+      terapkanPose(c, pose, t);
+      m.g.position.set(c.x, m.dy, c.z);
+      m.g.rotation.y = c.hadap;
+
+      const l = layar[c.id];                            // monitor menyala + berkedip hanya saat bekerja nyata
+      if (l && !l.tex && mode !== "idle") l.mesh.material.color.setHex(Math.floor(t * 4) % 2 ? l.on : l.alt);
+
+      const kunci = mode + "|" + teks;
+      if (kunci !== c.kunci) {
+        c.kunci = kunci;
+        c.bub.textContent = teks;
+        c.bub.className = "kt-bub" + (teks ? " kt-m-" + (kerja ? mode : "idle") : "");
       }
-      const s = c.path[0];
-      if (s.t === "loncat") { c.path.shift(); c.lompat = { fase: "keluar", t: 0, ke: s.ke, x: s.x, y: s.y }; c.pose = "jalan"; return; }
-      const dx = s.x - c.x, dy = (s.y - c.y) * .6, jarak = Math.hypot(dx, dy);
-      const lg = KEC * dt;
-      c.pose = "jalan";
-      if (Math.abs(dx) > .004) c.flip = dx < 0;
-      if (jarak <= lg) { c.x = s.x; c.y = s.y; c.path.shift(); }
-      else { c.x += (s.x - c.x) * lg / jarak; c.y += (s.y - c.y) * lg / jarak; }
+      v.set(c.x, 3, c.z).project(cam);
+      label.push({ el: c.lab, x: (v.x * 0.5 + 0.5) * W, y: (-v.y * 0.5 + 0.5) * H, w: c.lab.offsetWidth, h: c.lab.offsetHeight });
+    });
+    label.sort((a, b) => b.y - a.y).forEach((a, i) => {
+      for (let n = 0; n < i; n++) {
+        const tabrak = label.slice(0, i).find((b) => Math.abs(a.x - b.x) < (a.w + b.w) / 2 && a.y > b.y - b.h && a.y - a.h < b.y);
+        if (!tabrak) break;
+        a.y = tabrak.y - tabrak.h - 2;
+      }
+      a.el.style.transform = `translate(${a.x.toFixed(1)}px, ${a.y.toFixed(1)}px) translate(-50%, -100%)`;
     });
   }
-  function frame(t) {
-    if (mati) return;
-    raf = requestAnimationFrame(frame);
-    if (document.hidden) { tAkhir = 0; return; }
-    const dt = tAkhir ? Math.min(.1, (t - tAkhir) / 1000) : 0;
-    tAkhir = t;
-    langkah(dt);
-    tataSemua();
-    if (t - tTick > 1000) { tTick = t; tickKeputusan(Date.now(), false); world.classList.toggle("malam", jd.fase === "tidur"); }
-  }
 
-  /* --- input: geser, cubit, ketuk --- */
-  const ptr = new Map();
-  let gerak = 0, jarak0 = 0, s0 = 1, awalTap = null;
-  host.addEventListener("pointerdown", (e) => {
-    if (e.target.closest("button")) return;
-    ptr.set(e.pointerId, { x: e.clientX, y: e.clientY });
-    try { host.setPointerCapture(e.pointerId); } catch (_) { /* abaikan */ }
-    if (ptr.size === 1) { gerak = 0; awalTap = e.target.closest(".kt-ch"); }
-    if (ptr.size === 2) { const [a, b] = [...ptr.values()]; jarak0 = Math.hypot(a.x - b.x, a.y - b.y); s0 = cam.s; }
+  function geser(dx, dy) {
+    const w = Math.max(1, host.clientWidth);
+    const upp = (cam.right - cam.left) / cam.zoom / w;
+    const R = 0.7071;
+    const gx = -R * upp * (dx + dy / SIN_EL);
+    const gz = R * upp * (dx - dy / SIN_EL);
+    tuju.x += gx; tuju.z += gz; kam.x += gx; kam.z += gz;
+    jepitPan();
+  }
+  const ptrs = new Map();
+  let jarakAwal = 0, zoomAwal = 1;
+  const jarak2 = () => {
+    const a = [...ptrs.values()];
+    return a.length > 1 ? Math.hypot(a[0].x - a[1].x, a[0].y - a[1].y) : 0;
+  };
+  canvas.addEventListener("pointerdown", (e) => {
+    ptrs.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    try { canvas.setPointerCapture(e.pointerId); } catch (err) { /* abaikan */ }
+    if (ptrs.size === 2) { jarakAwal = jarak2(); zoomAwal = tuju.zoom; }
   });
-  host.addEventListener("pointermove", (e) => {
-    const p = ptr.get(e.pointerId);
+  canvas.addEventListener("pointermove", (e) => {
+    const p = ptrs.get(e.pointerId);
     if (!p) return;
     const dx = e.clientX - p.x, dy = e.clientY - p.y;
     p.x = e.clientX; p.y = e.clientY;
-    gerak += Math.abs(dx) + Math.abs(dy);
-    if (ptr.size === 1 && cam.s > 1.02) { cam.x += dx; cam.y += dy; terapkan(); }
-    else if (ptr.size === 2) {
-      const [a, b] = [...ptr.values()];
-      const d = Math.hypot(a.x - b.x, a.y - b.y);
-      const r = host.getBoundingClientRect();
-      if (jarak0 > 0) zoomKe(s0 * d / jarak0, (a.x + b.x) / 2 - r.left, (a.y + b.y) / 2 - r.top);
-    }
+    if (ptrs.size === 1) { if (e.pointerType !== "touch" || tuju.zoom > 1.05) geser(dx, dy); }
+    else if (ptrs.size === 2 && jarakAwal > 0) setZoom(zoomAwal * jarak2() / jarakAwal);
   });
-  const lepas = (e) => {
-    const ada = ptr.delete(e.pointerId);
-    if (ada && e.type === "pointerup" && ptr.size === 0 && gerak < 8) ketuk(e);
-  };
-  host.addEventListener("pointerup", lepas);
-  host.addEventListener("pointercancel", lepas);
-  host.addEventListener("wheel", (e) => {
+  const lepas = (e) => { ptrs.delete(e.pointerId); if (ptrs.size < 2) jarakAwal = 0; };
+  canvas.addEventListener("pointerup", lepas);
+  canvas.addEventListener("pointercancel", lepas);
+  canvas.addEventListener("wheel", (e) => {
     e.preventDefault();
-    const r = host.getBoundingClientRect();
-    zoomKe(cam.s * (e.deltaY < 0 ? 1.15 : 1 / 1.15), e.clientX - r.left, e.clientY - r.top);
+    setZoom(tuju.zoom * Math.exp(-e.deltaY * 0.0015));
   }, { passive: false });
-  function ketuk(e) {
-    if (awalTap && view.mode === "scene") {
-      const c = C[awalTap.dataset.id];
-      if (c) { c.pin = !c.pin; tata(c); }
-      return;
-    }
-    if (view.mode !== "gedung") return;
-    const r = host.getBoundingClientRect();
-    const nx = (e.clientX - r.left - cam.x) / cam.s / view.W, ny = (e.clientY - r.top - cam.y) / cam.s / view.H;
-    let pil = null, jmin = 1e9;
-    URUT.forEach((s) => {
-      const m = SC[s].m;
-      if (nx >= m[0] - .02 && nx <= m[2] + .02 && ny >= m[1] && ny <= m[3]) {
-        const d = Math.abs(ny - (m[1] + m[3]) / 2);
-        if (d < jmin) { jmin = d; pil = s; }
-      }
-    });
-    if (pil) tampil("scene", pil);
-  }
-  host.addEventListener("click", (e) => {
-    const b = e.target.closest("button");
-    if (!b) return;
-    if (b === back) { tampil("gedung"); return; }
-    if (b.dataset.z) zoomKe(cam.s * (b.dataset.z === "+" ? 1.4 : 1 / 1.4), view.sw / 2, view.sh / 2);
-  });
-  const onResize = () => { ukuran(); terapkan(); tataSemua(); };
-  window.addEventListener("resize", onResize);
 
-  /* --- antarmuka ke luar --- */
-  function fokus(id) {
-    if (id === "gedung") { tampil("gedung"); return; }
-    if (SC[id]) { tampil("scene", id); return; }
-    if (id === "mushola") { tampil("scene", "f1", [.27, .46], 2.6); return; }
-    const c = C[id];
-    if (c) tampil("scene", c.scene, [c.x, Math.max(.3, c.y - .05)], 2.3);
+  const ctl = document.createElement("div");
+  ctl.className = "kt-zoom";
+  ctl.innerHTML = `<button type="button" data-z="in" aria-label="Perbesar">+</button><button type="button" data-z="out" aria-label="Perkecil">−</button><button type="button" data-z="reset" aria-label="Kembali ke tengah">⌂</button>`;
+  ctl.addEventListener("click", (e) => {
+    const b = e.target.closest("[data-z]");
+    if (!b) return;
+    if (b.dataset.z === "in") setZoom(tuju.zoom * 1.5);
+    else if (b.dataset.z === "out") setZoom(tuju.zoom / 1.5);
+    else Object.assign(tuju, AWAL);
+  });
+  (panggung || host).appendChild(ctl);
+
+  /* ---------- Ukuran & loop ---------- */
+  function ukur() {
+    const w = Math.max(1, host.clientWidth), h = Math.max(1, host.clientHeight);
+    renderer.setSize(w, h, false);
+    const aspek = w / h;
+    baseHalfH = Math.max(19.5, 31 / aspek);
+    cam.left = -baseHalfH * aspek; cam.right = baseHalfH * aspek;
+    cam.top = baseHalfH; cam.bottom = -baseHalfH;
+    cam.updateProjectionMatrix();
   }
-  function setPeran(pr) {
-    const now = Date.now();
-    if (peran) ROLES.forEach((id) => {
-      const lama = peran[id] ? peran[id].mode : "idle", baru = pr[id] ? pr[id].mode : "idle";
-      if (lama === "idle" && (baru === "work" || baru === "alert")) C[id].dering = now + 6000;
-    });
-    peran = pr;
-    tickKeputusan(now, false);
+  const ro = new ResizeObserver(ukur);
+  ro.observe(host);
+  ukur();
+
+  let raf = 0, last = 0, t = 0, mati = false, dekat = false;
+  let lambat = 0, tingkat = 0;
+  function turunkanKualitas() {
+    tingkat++;
+    if (tingkat === 1) { sun.castShadow = false; }
+    else if (tingkat === 2 && dpr > 1) { dpr = 1; renderer.setPixelRatio(1); ukur(); }
   }
+  function frame(now) {
+    if (mati) return;
+    raf = requestAnimationFrame(frame);
+    if (document.hidden) return;
+    const ms = now - last;
+    if (ms < 30) return;
+    last = now;
+    const dt = Math.min(ms / 1000, 0.1);
+    t += dt;
+    if (ms > 55) { lambat++; if (lambat > 45 && tingkat < 2) { lambat = 0; turunkanKualitas(); } }
+    else if (lambat > 0) lambat--;
+    const k = 1 - Math.exp(-dt * 7);
+    kam.x += (tuju.x - kam.x) * k; kam.z += (tuju.z - kam.z) * k;
+    kam.zoom += (tuju.zoom - kam.zoom) * k;
+    cam.zoom = kam.zoom;
+    cam.position.set(kam.x + OFS[0], OFS[1], kam.z + OFS[2]);
+    cam.lookAt(kam.x, 0, kam.z);
+    cam.updateProjectionMatrix();
+    cam.updateMatrixWorld();
+    const d = kam.zoom > 1.8;
+    if (d !== dekat) { dekat = d; if (host.classList) { host.classList.toggle("kt-dekat", d); } }
+    if (host.classList) host.classList.toggle("kt-zoomed", tuju.zoom > 1.05);
+    perbarui(dt, t);
+    renderer.render(scene, cam);
+  }
+  raf = requestAnimationFrame(frame);
+
   function dispose() {
     mati = true;
     cancelAnimationFrame(raf);
-    window.removeEventListener("resize", onResize);
-    host.innerHTML = "";
+    ro.disconnect();
+    geos.forEach((g) => g.dispose());
+    Object.values(mats).forEach((m) => m.dispose());
+    texs.forEach((x) => x.dispose());
+    renderer.dispose();
+    try { renderer.forceContextLoss(); } catch (err) { /* abaikan */ }
+    chars.forEach((c) => c.lab.remove());
+    ctl.remove();
+    canvas.remove();
   }
-
-  tampil("gedung");
-  tickKeputusan(Date.now(), true);
-  tataSemua();
-  raf = requestAnimationFrame(frame);
-  return { setPeran, fokus, dispose, _C: C, _view: view, _tampil: tampil, _tick: tickKeputusan, _langkah: langkah };
+  return { setPeran, dispose };
 }
 
 /* ---------- Panggilan ke server ---------- */
@@ -652,31 +1226,9 @@ export async function mount(el, ctx) {
       <div class="kt-head">
         <span class="kt-dot" id="ktDot"></span>
         <span id="ktInfo">Menghubungkan ke bot…</span>
-        <span class="kt-jadwal" id="ktJadwal"></span>
       </div>
-      <div class="kt-fokus" id="ktLantai">
-        <button type="button" class="kt-chip on" data-fokus="gedung">Gedung</button>
-        <button type="button" class="kt-chip" data-fokus="f4">Lantai 4</button>
-        <button type="button" class="kt-chip" data-fokus="f3">Lantai 3</button>
-        <button type="button" class="kt-chip" data-fokus="f3k">Kamar Lt 3</button>
-        <button type="button" class="kt-chip" data-fokus="f2">Lantai 2</button>
-        <button type="button" class="kt-chip" data-fokus="f2k">Kamar Lt 2</button>
-        <button type="button" class="kt-chip" data-fokus="f1">Lantai 1</button>
-        <button type="button" class="kt-chip" data-fokus="taman">Taman</button>
-      </div>
-      <div class="kt-fokus" id="ktFokus">
-        <button type="button" class="kt-chip" data-fokus="direktur">Direktur</button>
-        <button type="button" class="kt-chip" data-fokus="penjadwal">Penjadwal</button>
-        <button type="button" class="kt-chip" data-fokus="editor">Editor QC</button>
-        <button type="button" class="kt-chip" data-fokus="cyber">Cyber</button>
-        <button type="button" class="kt-chip" data-fokus="penulis">Penulis</button>
-        <button type="button" class="kt-chip" data-fokus="desainer">Desainer</button>
-        <button type="button" class="kt-chip" data-fokus="sosmed">Sosmed</button>
-        <button type="button" class="kt-chip" data-fokus="ob">Office Boy</button>
-        <button type="button" class="kt-chip" data-fokus="mushola">Mushola</button>
-      </div>
-      <div class="kt-stage" id="ktStage"></div>
-      <p class="kt-note">Ketuk satu lantai di gedung untuk masuk ke dalamnya, atau pakai tombol di atas. Geser dan cubit (atau tombol + −) untuk zoom. Karakter hanya bekerja kalau ada tugas asli; di luar itu mereka mengikuti jadwal harian (jam kerja 07.00-17.00, istirahat, sholat berjamaah, tidur 21.00-04.00; Minggu libur). Layar Cyber Security hanya menampilkan data tugas, bukan pemantauan keamanan sungguhan.</p>
+      <div class="kt-stage" id="ktStage"><div class="kt-loading">Memuat kantor…</div></div>
+      <p class="kt-note">Geser untuk melihat seluruh kantor, cubit atau tombol + − untuk zoom. Gerak karakter mengikuti data tugas asli; kalau tidak ada tugas, mereka santai.</p>
 
       <h3 class="kt-h">Chat konten</h3>
       <div class="kt-chat">
@@ -729,8 +1281,6 @@ export async function mount(el, ctx) {
   const kalErr = el.querySelector("#ktKalErr");
   const kalFile = el.querySelector("#ktKalFile");
 
-  const fokusEl = el.querySelector("#ktFokus");
-  const lantaiEl = el.querySelector("#ktLantai");
   let online = true;
   let tugas = [];
   let chat = [];
@@ -746,16 +1296,6 @@ export async function mount(el, ctx) {
   const koreksiBuka = new Set();     // id tugas yang kotak koreksinya terbuka
   const draft = {};                  // catatan koreksi yang sedang diketik
   const gambarCache = new Map();     // "id:path" -> dataURL | "gagal" | "memuat"
-
-  /* --- fokus ruangan --- */
-  const klikFokus = (e) => {
-    const b = e.target.closest("[data-fokus]");
-    if (!b) return;
-    [fokusEl, lantaiEl].forEach((r) => r.querySelectorAll(".kt-chip").forEach((c) => c.classList.toggle("on", c === b)));
-    if (adegan) adegan.fokus(b.dataset.fokus);
-  };
-  fokusEl.addEventListener("click", klikFokus);
-  lantaiEl.addEventListener("click", klikFokus);
 
   /* --- pilihan jenis --- */
   function gambarJenis() {
@@ -774,21 +1314,9 @@ export async function mount(el, ctx) {
   gambarJenis();
 
   function setErr(teks) { errEl.textContent = teks || ""; }
-  const jadwalEl = el.querySelector("#ktJadwal");
-  function blokirJamaah() {
-    const j = jadwalDari(Date.now());
-    return j.jamaah ? `${j.label} (sekitar 5 menit). Tugas baru bisa dikirim setelah selesai.` : "";
-  }
-  function segarkanJadwal() {
-    const j = jadwalDari(Date.now());
-    jadwalEl.textContent = j.label;
-    const blok = j.jamaah;
-    if (blok) { kirimBtn.disabled = true; setErr(blokirJamaah()); }
-    else if (!sibuk) { kirimBtn.disabled = false; if (errEl.textContent.startsWith("Sholat")) setErr(""); }
-  }
   function setSibuk(v) {
     sibuk = v;
-    kirimBtn.disabled = v || jadwalDari(Date.now()).jamaah;
+    kirimBtn.disabled = v;
     kirimBtn.textContent = v ? "Mengirim…" : "Kirim ke tim";
     listEl.querySelectorAll("button").forEach((b) => { b.disabled = v; });
   }
@@ -810,8 +1338,6 @@ export async function mount(el, ctx) {
   }
 
   kirimBtn.addEventListener("click", async () => {
-    const blok = blokirJamaah();
-    if (blok) { setErr(blok); return; }
     const teks = inputEl.value.trim();
     if (teks.length < 5) { setErr("Tulis dulu maunya apa (minimal 5 huruf)."); return; }
     const data = { aksi: "buat", jenis, teks };
@@ -1069,8 +1595,6 @@ export async function mount(el, ctx) {
     }
     if (aksi === "hari") {
       const tgl = b.dataset.tgl;
-      const blok = blokirJamaah();
-      if (blok) { kalErr.textContent = blok; return; }
       if (!window.confirm(`Siapkan postingan tanggal ${tglPendek(tgl)} sekarang? Hasilnya muncul di daftar tugas.`)) return;
       const r = await kalJalankan({ aksi: "kalenderHari", tanggal: tgl });
       if (r) {
@@ -1089,15 +1613,29 @@ export async function mount(el, ctx) {
   }
   function segarkan() { segarkanPeran(); gambarDaftar(); }
 
-  // Tampilan gambar dibuat terpisah: kalau gagal, chat dan daftar tugas tetap jalan
-  try {
-    stage.innerHTML = "";
-    adegan = buatAdegan(stage);
-    if (peran) adegan.setPeran(peran);
-  } catch (err) {
-    console.error(err);
-    stage.innerHTML = `<div class="kt-loading">Tampilan kantor tidak bisa dimuat di perangkat ini. Chat dan daftar tugas tetap berjalan.</div>`;
-  }
+  // 3D dimuat terpisah: kalau gagal (offline / WebGL tidak ada), chat dan daftar tugas tetap jalan
+  (async () => {
+    try {
+      const THREE = await import(THREE_URL);
+      if (batal) return;
+      stage.innerHTML = "";
+      const gulir = document.createElement("div");
+      gulir.className = "kt-gulir";
+      const lantai = document.createElement("div");
+      lantai.className = "kt-lantai";
+      gulir.appendChild(lantai);
+      stage.appendChild(gulir);
+      const lebarkan = () => { lantai.style.width = Math.round(Math.max(gulir.clientWidth, gulir.clientHeight * 44 / 27)) + "px"; };
+      lebarkan();
+      new ResizeObserver(lebarkan).observe(gulir);
+      adegan = buatAdegan(THREE, lantai, stage);
+      gulir.scrollLeft = (lantai.clientWidth - gulir.clientWidth) / 2;
+      if (peran) adegan.setPeran(peran);
+    } catch (err) {
+      console.error(err);
+      if (!batal) stage.innerHTML = `<div class="kt-loading">Tampilan 3D tidak bisa dimuat di perangkat ini. Chat dan daftar tugas tetap berjalan.</div>`;
+    }
+  })();
 
   // Data tugas langsung (realtime)
   const q = query(collection(db, "konten_tugas"), orderBy("updatedAt", "desc"), limit(15));
@@ -1130,8 +1668,6 @@ export async function mount(el, ctx) {
 
   // Hanya untuk hal yang bergantung waktu (macet, perayaan). Daftar tugas tidak digambar ulang supaya ketikan aman.
   const tick = setInterval(segarkanPeran, 5000);
-  const tickJadwal = setInterval(segarkanJadwal, 3000);
-  segarkanJadwal();
   const tickWaktu = setInterval(() => {
     if (!listEl.contains(document.activeElement)) gambarDaftar();
   }, 30000);
@@ -1139,7 +1675,6 @@ export async function mount(el, ctx) {
   return () => {
     batal = true;
     clearInterval(tick);
-    clearInterval(tickJadwal);
     clearInterval(tickWaktu);
     stop();
     stopChat();

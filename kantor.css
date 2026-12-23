@@ -10,94 +10,56 @@
 .kt-dot.on { background: var(--success); box-shadow: 0 0 0 4px rgba(22, 163, 74, .18); }
 .kt-dot.off { background: var(--danger); }
 
-/* ---------- Panggung gambar (gedung + close-up) ---------- */
+/* ---------- Panggung 3D ---------- */
 .kt-stage {
-  position: relative; width: 100%; height: 520px;
-  border-radius: var(--radius); overflow: hidden; touch-action: pan-y;
-  background: #dfe5ec; box-shadow: var(--shadow-sm); user-select: none; -webkit-user-select: none;
+  position: relative; width: 100%;
+  aspect-ratio: 4 / 5; max-height: 66vh;
+  border-radius: var(--radius); overflow: hidden;
+  background: #63ad52; box-shadow: var(--shadow-sm);
 }
+.kt-canvas {
+  display: block; width: 100%; height: 100%;
+  touch-action: pan-x pan-y;
+  cursor: grab;
+}
+.kt-gulir { position: absolute; inset: 0; overflow-x: auto; overflow-y: hidden; }
+.kt-lantai { position: relative; height: 100%; }
+.kt-zoomed .kt-canvas { touch-action: none; }
 .kt-loading {
   position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
   padding: 24px; text-align: center; color: var(--text-muted); font-size: 14px;
 }
-.kt-world { position: absolute; left: 0; top: 0; transform-origin: 0 0; transition: opacity .18s; }
-.kt-world.ganti { opacity: 0; transition: none; }
-.kt-world.malam::after { content: ""; position: absolute; inset: 0; background: rgba(10, 25, 70, .32); pointer-events: none; z-index: 99999; }
-.kt-bg { position: absolute; left: 0; top: 0; width: 100%; height: 100%; display: block; pointer-events: none; }
-.kt-chs { position: absolute; inset: 0; pointer-events: none; }
-.kt-judul {
-  position: absolute; left: 0; right: 0; top: 0; z-index: 5; pointer-events: none; text-align: center;
-  font-size: 12px; font-weight: 700; color: #fff; padding: 6px 70px;
-  background: linear-gradient(rgba(15, 40, 80, .7), rgba(15, 40, 80, 0));
-}
-.kt-back {
-  position: absolute; left: 8px; top: 8px; z-index: 6; border: 0; border-radius: 99px;
-  background: rgba(255, 255, 255, .95); color: var(--primary); font-weight: 700; font-size: 12px;
-  padding: 6px 12px; box-shadow: var(--shadow-sm); cursor: pointer;
-}
-.kt-back[hidden] { display: none; }
 
-/* ---------- Karakter ---------- */
-.kt-ch { position: absolute; left: 0; top: 0; width: 0; height: 0; will-change: transform; pointer-events: auto; }
-.kt-sp { position: absolute; left: 0; bottom: 0; width: auto; transform: translateX(-50%); transform-origin: 50% 100%; display: block; pointer-events: none; filter: drop-shadow(0 2px 2px rgba(0, 0, 0, .3)); }
-.kt-flip .kt-sp { transform: translateX(-50%) scaleX(-1); }
-.kt-p-duduk .kt-sp { transform: translateX(-50%) translateY(38%); clip-path: inset(0 0 38% 0); -webkit-mask-image: linear-gradient(#000 82%, transparent 100%); mask-image: linear-gradient(#000 82%, transparent 100%); }
-.kt-p-tidur .kt-sp { transform: translateX(-50%) translateY(calc(var(--ih) * .42)) rotate(-75deg); transform-origin: 50% 50%; opacity: .93; }
-.kt-p-jalan .kt-sp { animation: kt-bob .45s ease-in-out infinite; }
-.kt-p-sholat .kt-sp { animation: kt-sujud 3.2s ease-in-out infinite; }
-@keyframes kt-bob { 50% { transform: translateX(-50%) translateY(-3%); } }
-.kt-flip.kt-p-jalan .kt-sp { animation-name: kt-bob-f; }
-@keyframes kt-bob-f { 50% { transform: translateX(-50%) translateY(-3%) scaleX(-1); } }
-@keyframes kt-sujud { 0%, 55%, 100% { transform: translateX(-50%) scaleY(1); } 70%, 85% { transform: translateX(-50%) scaleY(.82); } }
-
-/* ---------- Label & lencana ---------- */
+/* ---------- Label di atas karakter ---------- */
 .kt-lab {
-  position: absolute; left: 0; bottom: calc(var(--lab, 40px) + 3px); transform: translateX(-50%) scale(var(--inv, 1)); transform-origin: 50% 100%;
-  display: none; flex-direction: column; align-items: center; gap: 2px; white-space: nowrap; pointer-events: none;
+  position: absolute; left: 0; top: 0; pointer-events: none; will-change: transform;
+  display: flex; flex-direction: column; align-items: center; gap: 3px; white-space: nowrap;
 }
-.kt-dekat .kt-lab { display: flex; }
-.kt-p-sholat:not([data-id="direktur"]) .kt-lab { display: none !important; }
-.kt-nama { font-size: 10px; font-weight: 700; color: #fff; background: rgba(15, 40, 80, .78); padding: 1px 6px; border-radius: 99px; }
+.kt-nama {
+  font-size: 9px; font-weight: 700; color: #fff;
+  background: rgba(61, 82, 66, .85); padding: 1px 7px; border-radius: 99px;
+}
 .kt-bub {
-  max-width: 130px; white-space: normal; text-align: center; font-size: 10px; font-weight: 600; line-height: 1.25;
-  color: #64748b; background: #f8fafc; border: 1.2px solid #cbd5e1; border-radius: 8px; padding: 2px 6px; box-shadow: var(--shadow-sm);
+  display: none; max-width: 130px; white-space: normal; text-align: center;
+  font-size: 9px; font-weight: 600; line-height: 1.25; color: var(--text);
+  background: #fff; border: 1.5px solid var(--border); border-radius: 9px; padding: 3px 8px;
+  box-shadow: var(--shadow-sm);
 }
-.kt-bub:empty { display: none; }
-.kt-m-work .kt-bub  { border-color: var(--primary); background: var(--primary-light); color: var(--text); }
-.kt-m-wait .kt-bub  { border-color: var(--warning); background: #fff7e6; color: var(--text); }
-.kt-m-alert .kt-bub { border-color: var(--danger); background: #fdecec; color: var(--danger); }
-.kt-m-party .kt-bub { border-color: var(--success); background: #e8f8ee; color: var(--success); }
-.kt-bdg {
-  position: absolute; left: 0; bottom: calc(var(--ih, 20px) + 1px); transform: translateX(-50%);
-  min-width: 10px; text-align: center; font-size: 9px; font-weight: 800; line-height: 1; border-radius: 99px;
-  padding: 1px 3px; pointer-events: none; color: #fff; display: none;
-}
-.kt-m-work .kt-bdg, .kt-m-alert .kt-bdg, .kt-m-wait .kt-bdg, .kt-m-party .kt-bdg { display: block; }
-.kt-dekat .kt-bdg { display: none !important; }
-.kt-m-work .kt-bdg { background: var(--primary); }
-.kt-m-wait .kt-bdg { background: var(--warning); }
-.kt-m-alert .kt-bdg { background: var(--danger); }
-.kt-m-party .kt-bdg { background: var(--success); }
-
-/* ---------- Layar Cyber Security (tampilan data tugas, bukan pemantauan keamanan) ---------- */
-.kt-hack {
-  position: absolute; left: 80%; top: 38%; width: 5.6%; height: 7.2%; box-sizing: border-box; overflow: hidden;
-  background: #02140a; color: #39ff88; font-family: ui-monospace, Menlo, Consolas, monospace; line-height: 1.15;
-  padding: .3% .5%; border-radius: 2px; box-shadow: 0 0 6px rgba(57, 255, 136, .6); pointer-events: none; z-index: 99998;
-}
-.kt-hack[hidden] { display: none; }
+.kt-bub.kt-m-work  { display: block; border-color: var(--primary); background: var(--primary-light); }
+.kt-bub.kt-m-wait  { display: block; border-color: var(--warning); background: #fff7e6; }
+.kt-bub.kt-m-alert { display: block; border-color: var(--danger); background: #fdecec; color: var(--danger); }
+.kt-bub.kt-m-idle  { display: none; opacity: .85; border-color: #cbd5e1; background: #f8fafc; color: #64748b; }
+.kt-dekat .kt-bub.kt-m-idle { display: block; }
+.kt-bub.kt-m-party { display: block; border-color: var(--success); background: #e8f8ee; color: var(--success); }
 
 /* ---------- Zoom ---------- */
-.kt-zoom { position: absolute; right: 8px; bottom: 8px; display: flex; flex-direction: column; gap: 6px; z-index: 6; }
+.kt-zoom { position: absolute; right: 8px; bottom: 8px; display: flex; flex-direction: column; gap: 6px; z-index: 3; }
 .kt-zoom button {
   width: 38px; height: 38px; border-radius: 10px; border: 1px solid var(--border);
   background: rgba(255, 255, 255, .92); color: var(--text); font-size: 20px; font-weight: 700;
   line-height: 1; cursor: pointer; box-shadow: var(--shadow-sm); padding: 0;
 }
 .kt-zoom button:active { background: var(--primary-light); }
-.kt-fokus { display: flex; gap: 6px; overflow-x: auto; padding-bottom: 2px; -webkit-overflow-scrolling: touch; }
-.kt-fokus .kt-chip { flex: none; }
-.kt-jadwal { margin-left: auto; font-size: 12px; font-weight: 700; color: var(--primary); text-align: right; }
 
 .kt-note { font-size: 12px; color: var(--text-muted); line-height: 1.4; }
 
