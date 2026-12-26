@@ -11,7 +11,8 @@ self.addEventListener('activate', function (e) {
       .then(function () { return self.clients.claim(); })
   );
 });
-self.addEventListener('fetch', function (e) { e.respondWith(fetch(e.request)); });
+self.addEventListener('fetch', function (e) { var sendiri = e.request.method === 'GET' && new URL(e.request.url).origin === self.location.origin;
+  e.respondWith(sendiri ? fetch(e.request, { cache: 'no-cache' }) : fetch(e.request)); });   // selalu cek versi terbaru
 
 self.addEventListener('push', function (e) {
   var d = {};

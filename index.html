@@ -7,9 +7,9 @@
   <title>FW Admin</title>
   <link rel="icon" href="logofw.png">
   <link rel="manifest" href="manifest.webmanifest">
-  <link rel="stylesheet" href="root.css">
-  <link rel="stylesheet" href="components.css">
-  <link rel="stylesheet" href="index.css">
+  <link rel="stylesheet" href="css/root.css">
+  <link rel="stylesheet" href="css/components.css">
+  <link rel="stylesheet" href="css/index.css">
 </head>
 <body>
 
@@ -43,6 +43,9 @@
       </div>
     </div>
 
+    <div class="panel-kepala"><button type="button" id="btnKembali">‹ Menu</button><strong id="panelJudul"></strong></div>
+    <div class="panel-isi" id="panelView"></div>
+
     <nav class="sidebar-nav" id="nav"></nav>
 
     <button class="sidebar-logout" id="btnLogout" type="button">
@@ -50,6 +53,11 @@
       <span>Keluar</span>
     </button>
   </aside>
+
+  <button class="fab fab-konten" id="fabKonten" type="button" aria-label="Konten">
+    <svg class="ikon-bot" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 8V4.5M2 14h2M20 14h2M9 13v2M15 13v2"/><circle cx="12" cy="3.5" r="1"/><rect x="4" y="8" width="16" height="12" rx="4"/></svg>
+    <svg class="ikon-tutup" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>
+  </button>
 
   <!-- Floating button (di depan sidebar) -->
   <button class="fab" id="fab" type="button" aria-label="Buka menu" aria-expanded="false">
@@ -62,9 +70,9 @@
       window.addEventListener("load", () => navigator.serviceWorker.register("sw.js").catch(() => {}));
     }
   </script>
-  <script type="module" src="index.js"></script>
+  <script type="module" src="js/index.js"></script>
  <div id="devConsoleMount"></div>
-  <script src="devconsole.js"></script>
+  <script src="js/devconsole.js"></script>
   
   
 </body>
